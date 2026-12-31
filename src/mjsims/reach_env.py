@@ -30,7 +30,7 @@ from mjlab.utils.lab_api.math import matrix_from_quat
 from mjlab.viewer import ViewerConfig
 
 from mjsims.follow import BLOCK_HALF, GRIP_OPEN, HOME, JOINTS, MAX_JOINT_SPEED
-from mjsims.reach_score import _SAMPLES, GRASP_CENTRE, GRASP_HALF, JAWS_OPEN, NEAR, draw_grasp_space
+from mjsims.reach_score import _SAMPLES, FAR, GRASP_CENTRE, GRASP_HALF, JAWS_OPEN, draw_grasp_space
 
 ARM_XML = Path(__file__).parents[2] / "models/robotstudio_so101/so101.xml"
 
@@ -217,7 +217,7 @@ def _jaws_open(env):
 
 def closeness(env, asset_cfg):
     distance = block_from_hand(env, asset_cfg).norm(dim=1)
-    return (1 - torch.tanh(distance / NEAR)) * _jaws_open(env)
+    return (1 - distance / FAR).clamp(min=0) * _jaws_open(env)
 
 
 def inside(env, asset_cfg):

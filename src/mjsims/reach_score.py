@@ -9,7 +9,7 @@ GRASP_CENTRE = np.array([-0.012, 0.0, 0.0095])  # reaches just past the fingerti
 GRASP_HALF = np.array([0.018, 0.018, 0.0285])
 
 JAWS_OPEN = 0.5  # radians. Below this the jaws aren't open, so the space doesn't exist.
-NEAR = 0.10  # metres. Closeness falls to about a quarter at this distance.
+FAR = 0.80  # metres. Closeness falls evenly from 1 at the block to 0 here, further than the arm can ever be.
 
 # Points spread evenly through a block, from -1 to 1 on each axis
 _STEPS = np.linspace(-0.9, 0.9, 6)
@@ -25,7 +25,7 @@ def reach_score(hand_pos, hand_rot, jaw_angle, block_pos, block_rot, block_half)
     if jaw_angle < JAWS_OPEN:
         return 0.0, 0.0
     centre = hand_pos + hand_rot @ GRASP_CENTRE
-    closeness = 1 - np.tanh(np.linalg.norm(block_pos - centre) / NEAR)
+    closeness = max(0.0, 1 - np.linalg.norm(block_pos - centre) / FAR)
 
     points = block_pos + (_SAMPLES * block_half) @ block_rot.T
     in_hand = (points - hand_pos) @ hand_rot  # the same points, seen from the hand
