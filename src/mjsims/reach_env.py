@@ -34,6 +34,14 @@ ARM_XML = Path(__file__).parents[2] / "models/robotstudio_so101/so101.xml"
 PHYSICS_STEP = 0.005  # seconds
 STEPS_PER_ACTION = 4  # so the arm decides 50 times a second
 EPISODE_SECONDS = 4.0
+
+# The downloaded arm model's servos push at full force when only 0.17 degrees off target. On the real
+# STS3215, push (as a fraction of full) = gain * 0.166 * error in radians, so about 20 degrees.
+# 0.166 was measured by github.com/Rhoban/bam; 16 is the gain LeRobot sets on the SO101.
+SERVO_GAIN = 16
+FULL_FORCE = 2.94  # newton metres, 30 kg cm on the datasheet, same as the arm model
+SERVO_STIFFNESS = SERVO_GAIN * 0.166 * FULL_FORCE  # newton metres per radian
+
 BLOCK_X, BLOCK_Y = (0.18, 0.28), (-0.12, 0.12)  # metres, where blocks can start
 
 
@@ -42,6 +50,9 @@ BLOCK_X, BLOCK_Y = (0.18, 0.28), (-0.12, 0.12)  # metres, where blocks can start
 
 def arm_spec():
     spec = mujoco.MjSpec.from_file(str(ARM_XML))
+    for servo in spec.actuators:
+        # No extra damping here: the joints' own damping already gives the servo's real top speed.
+        servo.set_to_position(kp=SERVO_STIFFNESS, kv=0.0)
     draw_grasp_space(spec)
     return spec
 
