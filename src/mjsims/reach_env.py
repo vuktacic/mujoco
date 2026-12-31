@@ -1,0 +1,225 @@
+"""The reach task for mjlab: get the open jaws around a block, with thousands of arms at once.
+
+Every function here works on all the arms together, so each tensor's first dimension is the arm.
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import mujoco
+import torch
+from mjlab.actuator import XmlActuatorCfg
+from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
+from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.envs import mdp
+from mjlab.managers.action_manager import ActionTerm, ActionTermCfg
+from mjlab.managers.event_manager import EventTermCfg
+from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
+from mjlab.managers.reward_manager import RewardTermCfg
+from mjlab.managers.scene_entity_config import SceneEntityCfg
+from mjlab.managers.termination_manager import TerminationTermCfg
+from mjlab.rl import RslRlModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
+from mjlab.scene import SceneCfg
+from mjlab.sim import MujocoCfg, SimulationCfg
+from mjlab.tasks.registry import register_mjlab_task
+from mjlab.terrains import TerrainEntityCfg
+from mjlab.utils.lab_api.math import matrix_from_quat
+from mjlab.viewer import ViewerConfig
+
+from mjsims.follow import BLOCK_HALF, GRIP_OPEN, HOME, JOINTS, MAX_JOINT_SPEED
+from mjsims.reach_score import _SAMPLES, GRASP_CENTRE, GRASP_HALF, JAWS_OPEN, NEAR, draw_grasp_space
+
+ARM_XML = Path(__file__).parents[2] / "models/robotstudio_so101/so101.xml"
+
+PHYSICS_STEP = 0.005  # seconds
+STEPS_PER_ACTION = 4  # so the arm decides 50 times a second
+EPISODE_SECONDS = 4.0
+BLOCK_X, BLOCK_Y = (0.18, 0.28), (-0.12, 0.12)  # metres, where blocks can start
+
+
+# --- The scene ---
+
+
+def arm_spec():
+    spec = mujoco.MjSpec.from_file(str(ARM_XML))
+    draw_grasp_space(spec)
+    return spec
+
+
+def block_spec():
+    spec = mujoco.MjSpec()
+    body = spec.worldbody.add_body(name="block")
+    body.add_freejoint(name="block")
+    body.add_geom(name="block", type=mujoco.mjtGeom.mjGEOM_BOX, size=[BLOCK_HALF] * 3, mass=0.02,
+                  rgba=[0.2, 0.4, 1.0, 1.0])
+    return spec
+
+
+# --- What it controls ---
+
+
+@dataclass(kw_only=True)
+class JointNudgeCfg(ActionTermCfg):
+    """Each action turns the commanded angle of each arm joint a little. The jaws are held open."""
+
+    def build(self, env):
+        return JointNudge(self, env)
+
+
+class JointNudge(ActionTerm):
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.joints = self._entity.find_joints(JOINTS, preserve_order=True)[0]
+        self.jaw = self._entity.find_joints("gripper")[0]
+        limits = self._entity.data.soft_joint_pos_limits[:, self.joints]
+        self.low, self.high = limits[..., 0], limits[..., 1]
+        self.biggest = MAX_JOINT_SPEED * env.step_dt  # radians per action
+        self.actions = torch.zeros(self.num_envs, len(JOINTS), device=self.device)
+        self.command = self._entity.data.default_joint_pos[:, self.joints].clone()
+        self.jaw_command = torch.full((self.num_envs, 1), GRIP_OPEN, device=self.device)
+
+    @property
+    def action_dim(self):
+        return len(JOINTS)
+
+    @property
+    def raw_action(self):
+        return self.actions
+
+    def process_actions(self, actions):
+        self.actions[:] = actions
+        nudged = self.command + actions.clamp(-1, 1) * self.biggest
+        self.command[:] = torch.clamp(nudged, self.low, self.high)
+
+    def apply_actions(self):
+        self._entity.set_joint_position_target(self.command, joint_ids=self.joints)
+        self._entity.set_joint_position_target(self.jaw_command, joint_ids=self.jaw)
+
+    def reset(self, env_ids=None):
+        env_ids = slice(None) if env_ids is None else env_ids
+        self.actions[env_ids] = 0.0
+        self.command[env_ids] = self._entity.data.default_joint_pos[env_ids][:, self.joints]
+
+
+# --- What it sees ---
+
+
+def _hand_and_block(env, hand_cfg):
+    """Position and rotation matrix of the hand and of the block."""
+    hand, block = env.scene["robot"].data, env.scene["block"].data
+    return (hand.site_pos_w[:, hand_cfg.site_ids].squeeze(1),
+            matrix_from_quat(hand.site_quat_w[:, hand_cfg.site_ids].squeeze(1)),
+            block.root_link_pos_w,
+            matrix_from_quat(block.root_link_quat_w))
+
+
+HAND = SceneEntityCfg("robot", site_names=("gripperframe",))
+
+
+def block_from_hand(env, asset_cfg):
+    """Where the block's centre is, measured from the middle of the jaw space, as the hand sees it."""
+    hand_pos, hand_rot, block_pos, _ = _hand_and_block(env, asset_cfg)
+    in_hand = torch.einsum("nij,ni->nj", hand_rot, block_pos - hand_pos)
+    return in_hand - torch.tensor(GRASP_CENTRE, device=env.device, dtype=torch.float)
+
+
+def block_rotation_from_hand(env, asset_cfg):
+    """Which way the block is turned, as the hand sees it: two of its axes, six numbers."""
+    _, hand_rot, _, block_rot = _hand_and_block(env, asset_cfg)
+    return (hand_rot.transpose(1, 2) @ block_rot)[:, :, :2].flatten(1)
+
+
+# --- What earns points. The same rule as reach_score.py, for many arms at once. ---
+
+
+def _jaws_open(env):
+    robot = env.scene["robot"]
+    return robot.data.joint_pos[:, robot.find_joints("gripper")[0]].squeeze(1) >= JAWS_OPEN
+
+
+def closeness(env, asset_cfg):
+    distance = block_from_hand(env, asset_cfg).norm(dim=1)
+    return (1 - torch.tanh(distance / NEAR)) * _jaws_open(env)
+
+
+def inside(env, asset_cfg):
+    _, hand_rot, _, block_rot = _hand_and_block(env, asset_cfg)
+    samples = torch.tensor(_SAMPLES * BLOCK_HALF, device=env.device, dtype=torch.float)
+    turn = hand_rot.transpose(1, 2) @ block_rot
+    points = block_from_hand(env, asset_cfg)[:, None] + torch.einsum("nij,kj->nki", turn, samples)
+    half = torch.tensor(GRASP_HALF, device=env.device, dtype=torch.float)
+    return (points.abs() <= half).all(dim=2).float().mean(dim=1) * _jaws_open(env)
+
+
+# --- Putting it together ---
+
+
+def reach_env_cfg(play=False):
+    sees = {
+        "joint_angles": ObservationTermCfg(func=mdp.joint_pos_rel),
+        "joint_speeds": ObservationTermCfg(func=mdp.joint_vel_rel),
+        "block_position": ObservationTermCfg(func=block_from_hand, params={"asset_cfg": HAND}),
+        "block_rotation": ObservationTermCfg(func=block_rotation_from_hand, params={"asset_cfg": HAND}),
+        "last_action": ObservationTermCfg(func=mdp.last_action),
+    }
+    start_angles = dict(zip(JOINTS, HOME.tolist())) | {"gripper": GRIP_OPEN}
+    robot = EntityCfg(
+        spec_fn=arm_spec,
+        init_state=EntityCfg.InitialStateCfg(joint_pos=start_angles),
+        articulation=EntityArticulationInfoCfg(actuators=(XmlActuatorCfg(target_names_expr=(".*",)),)),
+    )
+    block = EntityCfg(spec_fn=block_spec, init_state=EntityCfg.InitialStateCfg(pos=(0, 0, BLOCK_HALF)))
+    return ManagerBasedRlEnvCfg(
+        scene=SceneCfg(terrain=TerrainEntityCfg(terrain_type="plane"), num_envs=9 if play else 2048,
+                       env_spacing=1.0, entities={"robot": robot, "block": block}),
+        actions={"joints": JointNudgeCfg(entity_name="robot")},
+        # The critic is a second network, used only in training, that guesses how well things will go.
+        observations={"actor": ObservationGroupCfg(sees), "critic": ObservationGroupCfg(dict(sees))},
+        rewards={
+            "closeness": RewardTermCfg(func=closeness, weight=1.0, params={"asset_cfg": HAND}),
+            "inside": RewardTermCfg(func=inside, weight=1.0, params={"asset_cfg": HAND}),
+        },
+        terminations={"time_out": TerminationTermCfg(func=mdp.time_out, time_out=True)},
+        events={
+            "place_arm": EventTermCfg(func=mdp.reset_root_state_uniform, mode="reset",
+                                      params={"pose_range": {}, "velocity_range": {}}),
+            "reset_joints": EventTermCfg(
+                func=mdp.reset_joints_by_offset, mode="reset",
+                params={"position_range": (0.0, 0.0), "velocity_range": (0.0, 0.0),
+                        "asset_cfg": SceneEntityCfg("robot", joint_names=(".*",))}),
+            "place_block": EventTermCfg(
+                func=mdp.reset_root_state_uniform, mode="reset",
+                params={"pose_range": {"x": BLOCK_X, "y": BLOCK_Y}, "velocity_range": {},
+                        "asset_cfg": SceneEntityCfg("block")}),
+        },
+        sim=SimulationCfg(nconmax=50, njmax=300, mujoco=MujocoCfg(
+            timestep=PHYSICS_STEP, iterations=10, ls_iterations=20, impratio=10, cone="elliptic")),
+        decimation=STEPS_PER_ACTION,
+        episode_length_s=EPISODE_SECONDS,
+        viewer=ViewerConfig(origin_type=ViewerConfig.OriginType.ASSET_BODY, entity_name="robot",
+                            body_name="base", distance=1.2, elevation=-25.0, azimuth=130.0),
+    )
+
+
+def reach_rl_cfg():
+    """Settings for PPO, the learning method. These follow mjlab's cube-lifting example."""
+    return RslRlOnPolicyRunnerCfg(
+        actor=RslRlModelCfg(hidden_dims=(256, 128, 64), activation="elu", obs_normalization=True,
+                            distribution_cfg={"class_name": "GaussianDistribution", "init_std": 1.0,
+                                              "std_type": "scalar"}),
+        critic=RslRlModelCfg(hidden_dims=(256, 128, 64), activation="elu", obs_normalization=True),
+        algorithm=RslRlPpoAlgorithmCfg(
+            value_loss_coef=1.0, use_clipped_value_loss=True, clip_param=0.2, entropy_coef=0.005,
+            num_learning_epochs=5, num_mini_batches=4, learning_rate=1.0e-3, schedule="adaptive",
+            gamma=0.99, lam=0.95, desired_kl=0.01, max_grad_norm=1.0),
+        experiment_name="reach",
+        num_steps_per_env=24,
+        max_iterations=500,
+        save_interval=50,
+        logger="tensorboard",  # keeps everything on this machine
+        upload_model=False,
+    )
+
+
+register_mjlab_task(task_id="Mjsims-Reach", env_cfg=reach_env_cfg(), play_env_cfg=reach_env_cfg(play=True),
+                    rl_cfg=reach_rl_cfg())

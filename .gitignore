@@ -3,3 +3,4 @@ out/
 __pycache__/
 internal-docs/
 AGENTS.md
+logs/

@@ -10,7 +10,7 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 
-from mjsims.reach_score import GRASP_CENTRE, GRASP_HALF, JAWS_OPEN, reach_score
+from mjsims.reach_score import JAWS_OPEN, draw_grasp_space, reach_score
 
 SCENE = Path(__file__).parents[2] / "models/robotstudio_so101/scene.xml"
 JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
@@ -27,6 +27,8 @@ TIP_DAMPING = 0.3  # Same idea for the tip. Too low and chasing the tip drags th
 MAX_NUDGE = 0.3  # radians, the biggest joint change in one IK nudge.
 MAX_NUDGES = 60  # Give up after this many.
 FINAL_NUDGES = 15  # The last few ignore the wanted tip, so position wins.
+
+MAX_CATCH_UP = 40  # physics steps per frame, so a long freeze doesn't cause a big jump
 
 BACKSPACE = 259  # the viewer's code for this key
 TURN_KEYS = {"W": (-1, 0), "S": (1, 0), "A": (0, -1), "D": (0, 1)}  # (tip, roll) direction
@@ -48,13 +50,7 @@ def load():
         block.add_freejoint()
         block.add_geom(name=name, type=mujoco.mjtGeom.mjGEOM_BOX, size=[BLOCK_HALF] * 3, mass=0.02,
                        rgba=colour)
-    # Show the space between the open jaws that the reach score is about.
-    hand = spec.site("gripperframe")
-    rotation = np.zeros(9)
-    mujoco.mju_quat2Mat(rotation, hand.quat / np.linalg.norm(hand.quat))
-    hand.parent.add_site(name="grasp_space", type=mujoco.mjtGeom.mjGEOM_BOX, size=GRASP_HALF,
-                         pos=hand.pos + rotation.reshape(3, 3) @ GRASP_CENTRE, quat=hand.quat,
-                         rgba=[1, 1, 1, 0.25])
+    draw_grasp_space(spec)
     return spec.compile()
 
 
@@ -207,6 +203,29 @@ class Follower:
         self.model.site("grasp_space").rgba[3] = 0.25 if jaws_open else 0
 
 
+class Performance:
+    """Averages timings over half a second so the numbers are readable."""
+
+    def __init__(self):
+        self.text = ("", "")
+        self.restart(0.0)
+
+    def restart(self, sim_time):
+        self.began, self.sim_began = time.time(), sim_time
+        self.frames, self.computing, self.waiting = 0, 0.0, 0.0
+
+    def add(self, sim_time, computing, waiting):
+        self.frames += 1
+        self.computing += computing
+        self.waiting += waiting
+        passed = time.time() - self.began
+        if passed >= 0.5:
+            self.text = ("frames per second\nsim speed\nphysics + maths\nwaiting on drawing",
+                         f"{self.frames / passed:.0f}\n{max(0, sim_time - self.sim_began) / passed:.2f}x\n"
+                         f"{self.computing / self.frames * 1000:.1f} ms\n{self.waiting / self.frames * 1000:.1f} ms")
+            self.restart(sim_time)
+
+
 def remove_shortcuts(letters):
     """Stop the viewer using these letters to toggle things like wireframe.
 
@@ -235,30 +254,46 @@ def main():
     )
     remove_shortcuts("WASDE")
     other_threads = threading.enumerate()
-    with mujoco.viewer.launch_passive(model, data, key_callback=follower.on_key,
-                                      show_left_ui=False, show_right_ui=False) as viewer:
+    with mujoco.viewer.launch_passive(model, data, key_callback=follower.on_key) as viewer:
         viewer.cam.lookat[:] = [0.2, 0, 0.12]
         viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 0.95, 130, -20
-        steps_per_frame = round(1 / 60 / model.opt.timestep)
+        with viewer.lock():
+            # Each of these redraws the whole arm, which is slow under WSL.
+            # Turn them back on under Rendering in the left panel.
+            viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 0
+            viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 0
+        performance = Performance()
+        previous = time.time()
         while viewer.is_running():
+            # Simulate however much time really passed, so slow drawing doesn't mean slow motion.
             started = time.time()
+            owed = min(started - previous, MAX_CATCH_UP * model.opt.timestep)
+            steps = int(owed / model.opt.timestep)
+            previous = started - (owed - steps * model.opt.timestep)  # carry the remainder over
             if follower.resets_left > 0:
                 follower.reset()
                 follower.resets_left -= 1
-            follower.turn(steps_per_frame * model.opt.timestep)
+            follower.turn(steps * model.opt.timestep)
             follower.aim()
-            for _ in range(steps_per_frame):
+            for _ in range(steps):
                 follower.step()
             follower.colour_marker()
+            closeness, inside = follower.score()
+            computed = time.time()
+
+            # Everything below can be held up by the window drawing the last frame.
             with viewer.lock():
                 # Keep the marker selected: the jaws hide it, so it is hard to click.
                 viewer.perturb.select = model.body("marker").id
-            closeness, inside = follower.score()
-            viewer.set_texts((mujoco.mjtFontScale.mjFONTSCALE_200, mujoco.mjtGridPos.mjGRID_TOPLEFT,
-                              "SCORE (blue block)\ncloseness\ninside jaws",
-                              f"{closeness + inside:.2f} / 2\n{closeness:.2f}\n{inside:.2f}"))
+            size = mujoco.mjtFontScale.mjFONTSCALE_150
+            viewer.set_texts([
+                (size, mujoco.mjtGridPos.mjGRID_TOPLEFT, "SCORE (blue block)\ncloseness\ninside jaws",
+                 f"{closeness + inside:.2f} / 2\n{closeness:.2f}\n{inside:.2f}"),
+                (size, mujoco.mjtGridPos.mjGRID_TOPRIGHT, *performance.text),
+            ])
             viewer.sync()
-            time.sleep(max(0, steps_per_frame * model.opt.timestep - (time.time() - started)))
+            performance.add(data.time, computed - started, time.time() - computed)
+            time.sleep(max(0, 1 / 60 - (time.time() - started)))
     # Let the window's thread finish, or MuJoCo can crash while Python shuts down.
     for thread in threading.enumerate():
         if thread not in other_threads:

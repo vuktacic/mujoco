@@ -1,5 +1,6 @@
 """The score for "get the open jaws around the block"."""
 
+import mujoco
 import numpy as np
 
 # The space between the open jaws: a box fixed to the hand, in metres.
@@ -30,3 +31,13 @@ def reach_score(hand_pos, hand_rot, jaw_angle, block_pos, block_rot, block_half)
     in_hand = (points - hand_pos) @ hand_rot  # the same points, seen from the hand
     inside = np.all(np.abs(in_hand - GRASP_CENTRE) <= GRASP_HALF, axis=1).mean()
     return float(closeness), float(inside)
+
+
+def draw_grasp_space(spec):
+    """Add a see-through box to the hand showing the space between the open jaws."""
+    hand = spec.site("gripperframe")
+    rotation = np.zeros(9)
+    mujoco.mju_quat2Mat(rotation, hand.quat / np.linalg.norm(hand.quat))
+    hand.parent.add_site(name="grasp_space", type=mujoco.mjtGeom.mjGEOM_BOX, size=GRASP_HALF,
+                         pos=hand.pos + rotation.reshape(3, 3) @ GRASP_CENTRE, quat=hand.quat,
+                         rgba=[1, 1, 1, 0.25])
