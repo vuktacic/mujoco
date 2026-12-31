@@ -1,0 +1,19 @@
+<mujoco model="ball_drop">
+  <!-- About 11 steps per contact at the stiffness below. Fewer than ~5 and the bounce goes wrong. -->
+  <option timestep="0.0005"/>
+
+  <worldbody>
+    <light pos="0 0 3"/>
+    <geom name="floor" type="plane" size="1 1 0.1" rgba="0.35 0.45 0.55 1"/>
+
+    <!-- pos is the ball's centre: 1 m drop + 0.02 m radius -->
+    <body name="ball" pos="0 0 1.02">
+      <freejoint name="ball"/>
+      <!-- Regulation ping pong ball: 40 mm, 2.7 g, hollow.
+           solref = "-stiffness -damping", per unit mass.
+           priority=1: the ball's contact settings beat those of whatever it hits. -->
+      <geom name="ball" type="sphere" size="0.02" mass="0.0027" shellinertia="true"
+            priority="1" solref="-300000 -78" rgba="1 0.55 0.1 1"/>
+    </body>
+  </worldbody>
+</mujoco>
