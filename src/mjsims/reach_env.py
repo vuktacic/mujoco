@@ -20,6 +20,7 @@ from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.rl import RslRlModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
 from mjlab.scene import SceneCfg
+from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.tasks.registry import register_mjlab_task
 from mjlab.terrains import TerrainEntityCfg
@@ -41,6 +42,9 @@ EPISODE_SECONDS = 4.0
 SERVO_GAIN = 16
 FULL_FORCE = 2.94  # newton metres, 30 kg cm on the datasheet, same as the arm model
 SERVO_STIFFNESS = SERVO_GAIN * 0.166 * FULL_FORCE  # newton metres per radian
+
+# Pressing on the table costs 1 point for every 20 newtons, up to 2 points. A light touch is nearly free.
+PRESS_PER_POINT, PRESS_MOST = 20.0, 2.0
 
 BLOCK_X, BLOCK_Y = (0.18, 0.28), (-0.12, 0.12)  # metres, where blocks can start
 
@@ -141,6 +145,7 @@ def block_rotation_from_hand(env, asset_cfg):
 
 
 # --- What earns points. The same rule as reach_score.py, for many arms at once. ---
+# Pressing on the table loses points. That part is only here, not in reach_score.py.
 
 
 def _jaws_open(env):
@@ -160,6 +165,25 @@ def inside(env, asset_cfg):
     points = block_from_hand(env, asset_cfg)[:, None] + torch.einsum("nij,kj->nki", turn, samples)
     half = torch.tensor(GRASP_HALF, device=env.device, dtype=torch.float)
     return (points.abs() <= half).all(dim=2).float().mean(dim=1) * _jaws_open(env)
+
+
+TABLE_PUSH = ContactSensorCfg(
+    name="table_push",
+    primary=ContactMatch(mode="subtree", pattern="base", entity="robot"),  # the whole arm
+    secondary=ContactMatch(mode="body", pattern="terrain"),
+    fields=("force",),
+    reduce="netforce",
+    history_length=STEPS_PER_ACTION,  # so a quick hit between two decisions still counts
+)
+
+
+def table_push(env):
+    """How hard the arm pushes down on the table, in newtons, averaged since the last decision."""
+    return env.scene["table_push"].data.force_history[..., 2].abs().mean(dim=2).squeeze(1)
+
+
+def pressing(env):
+    return (table_push(env) / PRESS_PER_POINT).clamp(max=PRESS_MOST)
 
 
 # --- Putting it together ---
@@ -182,13 +206,14 @@ def reach_env_cfg(play=False):
     block = EntityCfg(spec_fn=block_spec, init_state=EntityCfg.InitialStateCfg(pos=(0, 0, BLOCK_HALF)))
     return ManagerBasedRlEnvCfg(
         scene=SceneCfg(terrain=TerrainEntityCfg(terrain_type="plane"), num_envs=9 if play else 4096,
-                       env_spacing=1.0, entities={"robot": robot, "block": block}),
+                       env_spacing=1.0, entities={"robot": robot, "block": block}, sensors=(TABLE_PUSH,)),
         actions={"joints": JointNudgeCfg(entity_name="robot")},
         # The critic is a second network, used only in training, that guesses how well things will go.
         observations={"actor": ObservationGroupCfg(sees), "critic": ObservationGroupCfg(dict(sees))},
         rewards={
             "closeness": RewardTermCfg(func=closeness, weight=1.0, params={"asset_cfg": HAND}),
             "inside": RewardTermCfg(func=inside, weight=1.0, params={"asset_cfg": HAND}),
+            "pressing": RewardTermCfg(func=pressing, weight=-1.0),
         },
         terminations={"time_out": TerminationTermCfg(func=mdp.time_out, time_out=True)},
         events={
