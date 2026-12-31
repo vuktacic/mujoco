@@ -10,6 +10,8 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 
+from mjsims.reach_score import GRASP_CENTRE, GRASP_HALF, JAWS_OPEN, reach_score
+
 SCENE = Path(__file__).parents[2] / "models/robotstudio_so101/scene.xml"
 JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
 HOME = np.array([0.0, -0.3, 0.6, 0.6, 0.0])  # relaxed pose in radians, same order as JOINTS
@@ -46,6 +48,13 @@ def load():
         block.add_freejoint()
         block.add_geom(name=name, type=mujoco.mjtGeom.mjGEOM_BOX, size=[BLOCK_HALF] * 3, mass=0.02,
                        rgba=colour)
+    # Show the space between the open jaws that the reach score is about.
+    hand = spec.site("gripperframe")
+    rotation = np.zeros(9)
+    mujoco.mju_quat2Mat(rotation, hand.quat / np.linalg.norm(hand.quat))
+    hand.parent.add_site(name="grasp_space", type=mujoco.mjtGeom.mjGEOM_BOX, size=GRASP_HALF,
+                         pos=hand.pos + rotation.reshape(3, 3) @ GRASP_CENTRE, quat=hand.quat,
+                         rgba=[1, 1, 1, 0.25])
     return spec.compile()
 
 
@@ -183,10 +192,19 @@ class Follower:
         distance = np.linalg.norm(self.data.site_xpos[self.ik.site] - self.data.mocap_pos[0])
         return distance, max(abs(tip_of(actual) - self.tip), abs(actual[4] - self.roll))
 
+    def score(self, block="block1"):
+        """Score this moment as the reach task would, for the blue block."""
+        hand, body = self.data.site("gripperframe"), self.data.body(block)
+        return reach_score(hand.xpos, hand.xmat.reshape(3, 3), self.data.joint("gripper").qpos[0],
+                           body.xpos, body.xmat.reshape(3, 3), BLOCK_HALF)
+
     def colour_marker(self):
+        """Show how the hand is doing, and hide the jaw space while the jaws are closed."""
         distance, angle = self.gaps()
         colour = RED if distance > REACHED else ORANGE if angle > REACHED_ANGLE else GREEN
         self.model.geom("marker").rgba[:] = colour
+        jaws_open = self.data.joint("gripper").qpos[0] >= JAWS_OPEN
+        self.model.site("grasp_space").rgba[3] = 0.25 if jaws_open else 0
 
 
 def remove_shortcuts(letters):
@@ -235,6 +253,10 @@ def main():
             with viewer.lock():
                 # Keep the marker selected: the jaws hide it, so it is hard to click.
                 viewer.perturb.select = model.body("marker").id
+            closeness, inside = follower.score()
+            viewer.set_texts((mujoco.mjtFontScale.mjFONTSCALE_200, mujoco.mjtGridPos.mjGRID_TOPLEFT,
+                              "SCORE (blue block)\ncloseness\ninside jaws",
+                              f"{closeness + inside:.2f} / 2\n{closeness:.2f}\n{inside:.2f}"))
             viewer.sync()
             time.sleep(max(0, steps_per_frame * model.opt.timestep - (time.time() - started)))
     # Let the window's thread finish, or MuJoCo can crash while Python shuts down.

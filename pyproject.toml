@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "matplotlib>=3.11.2",
+    "mjlab~=1.6.2",
     "mujoco~=3.11.0",
 ]
 
