@@ -170,7 +170,7 @@ def reach_env_cfg(play=False):
     )
     block = EntityCfg(spec_fn=block_spec, init_state=EntityCfg.InitialStateCfg(pos=(0, 0, BLOCK_HALF)))
     return ManagerBasedRlEnvCfg(
-        scene=SceneCfg(terrain=TerrainEntityCfg(terrain_type="plane"), num_envs=9 if play else 2048,
+        scene=SceneCfg(terrain=TerrainEntityCfg(terrain_type="plane"), num_envs=9 if play else 5120,
                        env_spacing=1.0, entities={"robot": robot, "block": block}),
         actions={"joints": JointNudgeCfg(entity_name="robot")},
         # The critic is a second network, used only in training, that guesses how well things will go.
