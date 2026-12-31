@@ -4,9 +4,11 @@ Every function here works on all the arms together, so each tensor's first dimen
 """
 
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 import mujoco
+import numpy as np
 import torch
 from mjlab.actuator import XmlActuatorCfg
 from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
@@ -46,7 +48,14 @@ SERVO_STIFFNESS = SERVO_GAIN * 0.166 * FULL_FORCE  # newton metres per radian
 # Pressing on the table costs 1 point for every 20 newtons, up to 2 points. A light touch is nearly free.
 PRESS_PER_POINT, PRESS_MOST = 20.0, 2.0
 
-BLOCK_X, BLOCK_Y = (0.18, 0.28), (-0.12, 0.12)  # metres, where blocks can start
+# Where blocks can start: anywhere the open jaws can get fully round them.
+TURN_AXIS_X = 0.0388  # metres, the vertical axis the whole arm turns about
+BLOCK_NEAR, BLOCK_FAR = 0.10, 0.30  # metres from that axis
+BLOCK_SIDE = np.radians(105)  # how far round to each side
+
+# How the arm can start: any joint angles that keep it this far above the table, clear of any block.
+START_CLEARANCE = 0.05  # metres
+START_POSES = 8192  # different poses to pick from
 
 
 # --- The scene ---
@@ -113,7 +122,60 @@ class JointNudge(ActionTerm):
     def reset(self, env_ids=None):
         env_ids = slice(None) if env_ids is None else env_ids
         self.actions[env_ids] = 0.0
-        self.command[env_ids] = self._entity.data.default_joint_pos[env_ids][:, self.joints]
+        self.command[env_ids] = self._entity.data.joint_pos[env_ids][:, self.joints]
+
+
+# --- How each attempt starts ---
+
+
+@cache
+def start_poses():
+    """Random arm poses, in JOINTS order, that touch neither the arm itself nor a table raised by the clearance."""
+    spec = arm_spec()
+    spec.worldbody.add_geom(name="table", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[2, 2, 0.1],
+                            pos=[0, 0, START_CLEARANCE])
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    joints = [model.joint(name) for name in JOINTS]
+    where = [joint.qposadr[0] for joint in joints]
+    low, high = np.array([joint.range for joint in joints]).T
+    data.qpos[model.joint("gripper").qposadr[0]] = GRIP_OPEN
+    fixed = model.body("shoulder").id  # only turns on the spot, and always sits lower than the clearance
+
+    random, poses = np.random.default_rng(0), []
+    while len(poses) < START_POSES:
+        data.qpos[where] = random.uniform(low, high)
+        mujoco.mj_kinematics(model, data)
+        mujoco.mj_comPos(model, data)
+        mujoco.mj_collision(model, data)
+        bodies = model.geom_bodyid[data.contact.geom]
+        if not np.any(~((bodies == fixed).any(axis=1) & (bodies == 0).any(axis=1))):
+            poses.append(data.qpos[where].copy())
+    return np.array(poses)
+
+
+def place_arm_anyhow(env, env_ids):
+    robot = env.scene["robot"]
+    poses = torch.tensor(start_poses(), device=env.device, dtype=torch.float)
+    angles = robot.data.default_joint_pos[env_ids].clone()
+    joints = robot.find_joints(JOINTS, preserve_order=True)[0]
+    angles[:, joints] = poses[torch.randint(len(poses), (len(env_ids),), device=env.device)]
+    robot.write_joint_state_to_sim(angles, torch.zeros_like(angles), env_ids=env_ids)
+
+
+def place_block_anywhere(env, env_ids):
+    chance = torch.rand(3, len(env_ids), device=env.device)
+    # The square root spreads blocks evenly over the area. Without it they'd bunch up near the arm.
+    distance = (BLOCK_NEAR**2 + chance[0] * (BLOCK_FAR**2 - BLOCK_NEAR**2)).sqrt()
+    side = (2 * chance[1] - 1) * BLOCK_SIDE
+    turn = (chance[2] - 0.5) * torch.pi / 2  # a cube looks the same every 90 degrees, so this is every way round
+    state = torch.zeros(len(env_ids), 13, device=env.device)  # position, rotation, then no speed
+    state[:, 0] = TURN_AXIS_X + distance * side.cos()
+    state[:, 1] = distance * side.sin()
+    state[:, 2] = BLOCK_HALF
+    state[:, :3] += env.scene.env_origins[env_ids]
+    state[:, 3], state[:, 6] = (turn / 2).cos(), (turn / 2).sin()
+    env.scene["block"].write_root_state_to_sim(state, env_ids=env_ids)
 
 
 # --- What it sees ---
@@ -219,14 +281,8 @@ def reach_env_cfg(play=False):
         events={
             "place_arm": EventTermCfg(func=mdp.reset_root_state_uniform, mode="reset",
                                       params={"pose_range": {}, "velocity_range": {}}),
-            "reset_joints": EventTermCfg(
-                func=mdp.reset_joints_by_offset, mode="reset",
-                params={"position_range": (0.0, 0.0), "velocity_range": (0.0, 0.0),
-                        "asset_cfg": SceneEntityCfg("robot", joint_names=(".*",))}),
-            "place_block": EventTermCfg(
-                func=mdp.reset_root_state_uniform, mode="reset",
-                params={"pose_range": {"x": BLOCK_X, "y": BLOCK_Y}, "velocity_range": {},
-                        "asset_cfg": SceneEntityCfg("block")}),
+            "pose_arm": EventTermCfg(func=place_arm_anyhow, mode="reset"),
+            "place_block": EventTermCfg(func=place_block_anywhere, mode="reset"),
         },
         sim=SimulationCfg(nconmax=50, njmax=300, mujoco=MujocoCfg(
             timestep=PHYSICS_STEP, iterations=10, ls_iterations=20, impratio=10, cone="elliptic")),

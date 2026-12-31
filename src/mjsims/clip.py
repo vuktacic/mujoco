@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 from mjsims.preview import RUNS, round_of
 from mjsims.reach_env import HAND, closeness, inside, reach_env_cfg, reach_rl_cfg, table_push
 
-ATTEMPTS, ARMS, SIZE = 3, 64, 640  # the clip shows one arm, the statistics use all of them
+ATTEMPTS, ARMS, SIZE = 5, 64, 640  # the clip shows one arm, the statistics use all of them
 
 
 def main():
@@ -34,8 +34,8 @@ def main():
 
     camera = env._offline_renderer._cam
     camera.type = mujoco.mjtCamera.mjCAMERA_FREE
-    camera.lookat[:] = env.scene.env_origins[0].cpu().numpy() + [0.17, 0, 0.07]
-    camera.distance, camera.azimuth, camera.elevation = 0.75, 130, -22
+    camera.lookat[:] = env.scene.env_origins[0].cpu().numpy() + [0.08, 0, 0.1]
+    camera.distance, camera.azimuth, camera.elevation = 1.15, 150, -30
 
     out = RUNS.parents[2] / f"out/reach_round_{chosen}.mp4"
     video = subprocess.Popen(
