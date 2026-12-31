@@ -215,7 +215,7 @@ def reach_rl_cfg():
         experiment_name="reach",
         num_steps_per_env=24,
         max_iterations=500,
-        save_interval=50,
+        save_interval=25,  # rounds between saved copies of the brain, for previews
         logger="tensorboard",  # keeps everything on this machine
         upload_model=False,
     )
