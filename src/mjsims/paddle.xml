@@ -1,0 +1,15 @@
+<mujoco model="paddle_drop">
+  <!-- Reuse the floor, ball, bounce settings and timestep from step 1. -->
+  <include file="ball.xml"/>
+
+  <worldbody>
+    <!-- No joint inside this body, so it is fixed in the air.
+         pos is the centre of the hitting surface. -->
+    <body name="paddle" pos="0 0 0.3">
+      <!-- cylinder size = radius, half thickness: 15 cm across, 12 mm thick -->
+      <geom name="face" type="cylinder" size="0.075 0.006" pos="0 0 -0.006" rgba="0.75 0.15 0.15 1"/>
+      <!-- box size = half lengths: 10 cm long handle -->
+      <geom name="handle" type="box" size="0.05 0.014 0.01" pos="-0.12 0 -0.01" rgba="0.7 0.5 0.3 1"/>
+    </body>
+  </worldbody>
+</mujoco>
