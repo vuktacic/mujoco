@@ -1,9 +1,11 @@
-"""Steer the SO101's hand: drag a marker to move it, use WASD to rotate it."""
+"""Steer the SO101's hand with the mouse and keyboard, and stack two blocks."""
 
+import ctypes
 import threading
 import time
 from pathlib import Path
 
+import glfw
 import mujoco
 import mujoco.viewer
 import numpy as np
@@ -12,13 +14,20 @@ SCENE = Path(__file__).parents[2] / "models/robotstudio_so101/scene.xml"
 JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
 HOME = np.array([0.0, -0.3, 0.6, 0.6, 0.0])  # relaxed pose in radians, same order as JOINTS
 
+GRIP_OPEN, GRIP_CLOSED = 0.6, -0.17  # radians. Closed aims past the block, so the jaws squeeze it.
+BLOCKS = {"block1": ([0.22, 0.07], [0.2, 0.4, 1.0, 1.0]), "block2": ([0.22, -0.07], [0.7, 0.3, 0.9, 1.0])}
+BLOCK_HALF = 0.015  # half a block's width in metres, so blocks are 3 cm cubes
+
 MAX_JOINT_SPEED = 3.0  # rad/s. Lower = lazier arm.
-TURN = np.radians(5)  # rotation per key press
+TURN_SPEED = np.radians(60)  # rad/s while a WASD key is held
 DAMPING = 0.02  # Higher = calmer near full stretch, but slower to close the last gap.
 TIP_DAMPING = 0.3  # Same idea for the tip. Too low and chasing the tip drags the hand off target.
 MAX_NUDGE = 0.3  # radians, the biggest joint change in one IK nudge.
 MAX_NUDGES = 60  # Give up after this many.
 FINAL_NUDGES = 15  # The last few ignore the wanted tip, so position wins.
+
+BACKSPACE = 259  # the viewer's code for this key
+TURN_KEYS = {"W": (-1, 0), "S": (1, 0), "A": (0, -1), "D": (0, 1)}  # (tip, roll) direction
 
 REACHED = 0.01  # metres
 REACHED_ANGLE = np.radians(3)
@@ -26,12 +35,17 @@ GREEN, ORANGE, RED = [0.1, 0.9, 0.2, 0.6], [1.0, 0.6, 0.0, 0.6], [1.0, 0.15, 0.1
 
 
 def load():
-    """Load the arm and add the marker."""
+    """Load the arm, then add the marker and the blocks."""
     spec = mujoco.MjSpec.from_file(str(SCENE))
     # A mocap body ignores physics: it stays wherever you put it.
     marker = spec.worldbody.add_body(name="marker", mocap=True)
     marker.add_geom(name="marker", type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.015, 0, 0],
                     rgba=GREEN, contype=0, conaffinity=0)
+    for name, (xy, colour) in BLOCKS.items():
+        block = spec.worldbody.add_body(name=name, pos=[*xy, BLOCK_HALF])
+        block.add_freejoint()
+        block.add_geom(name=name, type=mujoco.mjtGeom.mjGEOM_BOX, size=[BLOCK_HALF] * 3, mass=0.02,
+                       rgba=colour)
     return spec.compile()
 
 
@@ -115,17 +129,40 @@ class Follower:
         self.data = mujoco.MjData(self.model)
         self.ik = HandIK(self.model)
         self.motors = [self.model.actuator(name).id for name in JOINTS]
+        self.window = None
+        self.resets_left = 0
+        self.gripper = self.model.actuator("gripper").id
+        self.reset()
+
+    def reset(self):
+        """Put everything back where it started."""
+        mujoco.mj_resetData(self.model, self.data)
         self.tip, self.roll = tip_of(HOME), HOME[4]
+        self.grip = self.grip_goal = GRIP_OPEN
         self.goal = self.angles = HOME.copy()
         self.data.qpos[self.ik.qpos] = HOME
+        self.data.qpos[self.model.joint("gripper").qposadr[0]] = GRIP_OPEN
         self.data.mocap_pos[0] = self.ik.hand_position(HOME)
         mujoco.mj_forward(self.model, self.data)
 
     def on_key(self, key):
-        """W/S tips the hand up/down, A/D rolls it."""
-        tip_turns, roll_turns = {"W": (-1, 0), "S": (1, 0), "A": (0, -1), "D": (0, 1)}.get(chr(key), (0, 0))
-        self.tip = np.clip(self.tip + tip_turns * TURN, -np.pi / 2, np.pi / 2)
-        self.roll = np.clip(self.roll + roll_turns * TURN, self.ik.low[4], self.ik.high[4])
+        """Handle one-off keys: E opens or closes the jaws, Backspace starts over."""
+        if self.window is None:
+            self.window = glfw.get_current_context()  # lets us ask later which keys are held
+        if key == BACKSPACE:
+            # The viewer also does its own reset, a frame or so later. Repeat ours to have the last word.
+            self.resets_left = 5
+        elif key == ord("E"):
+            self.grip_goal = GRIP_OPEN if self.grip_goal == GRIP_CLOSED else GRIP_CLOSED
+
+    def turn(self, dt):
+        """Rotate the hand while W/S (tip) or A/D (roll) is held down."""
+        if self.window is None:  # no key pressed yet
+            return
+        for letter, (tip, roll) in TURN_KEYS.items():
+            if glfw.get_key(self.window, ord(letter)) == glfw.PRESS:
+                self.tip = np.clip(self.tip + tip * TURN_SPEED * dt, -np.pi / 2, np.pi / 2)
+                self.roll = np.clip(self.roll + roll * TURN_SPEED * dt, self.ik.low[4], self.ik.high[4])
 
     def aim(self):
         """Work out where the joints should go for the marker's position and the wanted rotation."""
@@ -135,7 +172,9 @@ class Follower:
         """Move the motor commands towards the goal at a limited speed, then run the physics."""
         most = MAX_JOINT_SPEED * self.model.opt.timestep
         self.angles = self.angles + np.clip(self.goal - self.angles, -most, most)
+        self.grip += np.clip(self.grip_goal - self.grip, -most, most)
         self.data.ctrl[self.motors] = self.angles
+        self.data.ctrl[self.gripper] = self.grip
         mujoco.mj_step(self.model, self.data)
 
     def gaps(self):
@@ -150,12 +189,18 @@ class Follower:
         self.model.geom("marker").rgba[:] = colour
 
 
-def undo_shortcuts(viewer):
-    """W, A, S and D also toggle viewer display options. Put those back."""
-    viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_AUTOCONNECT] = 0
-    viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_STATIC] = 1
-    viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_WIREFRAME] = 0
-    viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 1
+def remove_shortcuts(letters):
+    """Stop the viewer using these letters to toggle things like wireframe.
+
+    It has no setting for this. It reads its shortcuts from two tables inside the MuJoCo
+    library when a window opens, so blank those entries first.
+    """
+    library = ctypes.CDLL(str(next(Path(mujoco.__file__).parent.glob("libmujoco.so*"))))
+    for name, table in (("mjVISSTRING", mujoco.mjVISSTRING), ("mjRNDSTRING", mujoco.mjRNDSTRING)):
+        entries = (ctypes.c_char_p * 3 * len(table)).in_dll(library, name)
+        for entry in entries:
+            if entry[2] and entry[2].decode() in letters:
+                entry[2] = b""
 
 
 def main():
@@ -164,10 +209,13 @@ def main():
     print(
         "Ctrl + right mouse drag          move the ball up/down and sideways\n"
         "Ctrl + Shift + right mouse drag  move the ball flat\n"
-        "W / S                            tip the hand up / down\n"
-        "A / D                            roll the hand\n"
+        "W / S (hold)                     tip the hand up / down\n"
+        "A / D (hold)                     roll the hand\n"
+        "E                                open / close the jaws\n"
+        "Backspace                        start over\n"
         "Ball: green = there, orange = right place but wrong angle, red = can't reach or still moving"
     )
+    remove_shortcuts("WASDE")
     other_threads = threading.enumerate()
     with mujoco.viewer.launch_passive(model, data, key_callback=follower.on_key,
                                       show_left_ui=False, show_right_ui=False) as viewer:
@@ -176,6 +224,10 @@ def main():
         steps_per_frame = round(1 / 60 / model.opt.timestep)
         while viewer.is_running():
             started = time.time()
+            if follower.resets_left > 0:
+                follower.reset()
+                follower.resets_left -= 1
+            follower.turn(steps_per_frame * model.opt.timestep)
             follower.aim()
             for _ in range(steps_per_frame):
                 follower.step()
@@ -183,7 +235,6 @@ def main():
             with viewer.lock():
                 # Keep the marker selected: the jaws hide it, so it is hard to click.
                 viewer.perturb.select = model.body("marker").id
-                undo_shortcuts(viewer)
             viewer.sync()
             time.sleep(max(0, steps_per_frame * model.opt.timestep - (time.time() - started)))
     # Let the window's thread finish, or MuJoCo can crash while Python shuts down.
