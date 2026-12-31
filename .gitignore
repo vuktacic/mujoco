@@ -4,3 +4,4 @@ __pycache__/
 internal-docs/
 AGENTS.md
 logs/
+MUJOCO_LOG.TXT
