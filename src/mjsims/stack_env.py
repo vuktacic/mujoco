@@ -19,7 +19,8 @@ from mjsims.reach_env import BLOCK_FAR, BLOCK_NEAR, HAND, _hand_and_block, block
 from mjsims.reach_score import JAWS_OPEN
 
 SETTLE = 0.03  # metres from the resting spot where the settling points have dropped to about a quarter
-JUST_PLACED = 0.50  # share of attempts that start with the block already on the stack, so the ending is learned first
+JUST_PLACED = 0.30  # share of attempts that start with the block already on the stack, so the ending is learned first
+AROUND_BLOCK = 0.25  # share that start with the open jaws around the loose block on the table, so grabbing is found early
 ENDING_SECONDS = 1.5  # and how long those last. Short, so more of the practice is about the ending itself.
 TWIST_FREE = 0.5  # share of the wrist's turning range that is free to use. A block looks the same every quarter turn.
 
@@ -159,9 +160,9 @@ def close_up(env):
 # --- Starting, and going again ---
 
 
-def start_over(env, env_ids, just_placed):
+def start_over(env, env_ids, just_placed, around_block):
     already_stacked(env)[env_ids] = 0
-    env._ending_only[env_ids] = place_everything(env, env_ids, just_placed)
+    env._ending_only[env_ids] = place_everything(env, env_ids, just_placed, around_block)
     env._stacked_for[env_ids] = 0
 
 
@@ -201,7 +202,8 @@ def stack_env_cfg(play=False, in_a_row=False):
         group.terms["command_gap"] = ObservationTermCfg(func=command_gap)
         group.terms["close_up"] = ObservationTermCfg(func=close_up)
     cfg.events["place_everything"] = EventTermCfg(func=start_over, mode="reset",
-                                                  params={"just_placed": 0.0 if play else JUST_PLACED})
+                                                  params={"just_placed": 0.0 if play else JUST_PLACED,
+                                                          "around_block": 0.0 if play else AROUND_BLOCK})
     points = {  # most it can earn, and how
         "closeness": (1.0, or_resting, {**hand, "func": reach_closeness}),
         "inside": (1.0, or_resting, {**hand, "func": reach_inside}),
