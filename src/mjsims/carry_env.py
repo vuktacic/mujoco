@@ -38,6 +38,7 @@ LET_GO_POSES = 2048
 ZONE_SIDE = 0.01  # metres either way from the stack's centre
 ZONE_TALL = 0.03  # metres up from where the block would rest
 CARRY_FAR = 0.60  # metres from the volume where the carry points run out. Nothing starts further away.
+FINISH_FAR = 0.10  # metres from the volume where the bonus for getting inside starts to grow
 STANDING = 0.01  # metres the top block may sink before the stack counts as fallen
 
 EPISODE_SECONDS = 6.0
@@ -204,6 +205,11 @@ def carry(env, asset_cfg=HAND):
     return (1 - distance_to_zone(env) / CARRY_FAR).clamp(min=0) * held(env, asset_cfg) * standing(env)
 
 
+def finish(env, asset_cfg=HAND):
+    """The bonus for being in the volume. It grows over the last stretch, so parking nearby isn't worth it."""
+    return (1 - distance_to_zone(env) / FINISH_FAR).clamp(min=0) * held(env, asset_cfg) * standing(env)
+
+
 # --- Putting it together ---
 
 
@@ -225,6 +231,7 @@ def carry_env_cfg(play=False):
     cfg.events["place_everything"] = EventTermCfg(func=place_everything, mode="reset")
     cfg.rewards["lift"] = RewardTermCfg(func=lift_to_stack, weight=2.0, params={"asset_cfg": HAND})
     cfg.rewards["carry"] = RewardTermCfg(func=carry, weight=2.0, params={"asset_cfg": HAND})
+    cfg.rewards["finish"] = RewardTermCfg(func=finish, weight=3.0, params={"asset_cfg": HAND})
     # Safety net: restart an attempt whose physics turned into nonsense, before it reaches the brain
     cfg.terminations["broken_physics"] = TerminationTermCfg(func=mdp.nan_detection)
     cfg.episode_length_s = EPISODE_SECONDS
