@@ -12,6 +12,7 @@ from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
 from mjlab.tasks.registry import load_env_cfg, load_rl_cfg
 from PIL import Image, ImageDraw, ImageFont
 
+from mjsims.carry_env import distance_to_zone, stack_blocks, standing
 from mjsims.lift_env import height, held, tilt
 from mjsims.preview import RUNS, TASKS, pick_brain
 from mjsims.reach_env import HAND, closeness, inside, table_push
@@ -21,7 +22,8 @@ ATTEMPTS, ARMS, SIZE = 3, 64, 640  # the clip shows one arm, the statistics use 
 
 def main():
     kind, chosen, brain = pick_brain()
-    lifting = kind == "lift"
+    carrying = kind == "carry"
+    lifting = carrying or kind == "lift"
 
     cfg = load_env_cfg(TASKS[kind], play=True)
     cfg.scene.num_envs = ARMS
@@ -48,7 +50,7 @@ def main():
 
     HAND.resolve(env.scene)
     steps = env.max_episode_length
-    scores, moves, speeds, pushes, lifts = [], [], [], [], []
+    scores, moves, speeds, pushes, lifts, carries = [], [], [], [], [], []
     obs = wrapped.get_observations()
     with torch.inference_mode():
         for step in range(ATTEMPTS * steps):
@@ -62,6 +64,10 @@ def main():
                 lifts.append(torch.stack([height(env) * 100, held(env).float(), tilt(env)]))
                 info = (f"block {lifts[-1][0, 0]:.1f} cm up, {'held' if lifts[-1][1, 0] else 'not held'}, "
                         f"tilt {lifts[-1][2, 0]:.0f} deg")
+                if carrying:
+                    carries.append(torch.stack([distance_to_zone(env) * 100, standing(env).float(), stack_blocks(env).float()]))
+                    info += (f"\n{carries[-1][0, 0]:.1f} cm from the volume, "
+                             f"stack {'standing' if carries[-1][1, 0] else 'FALLEN'}")
             else:
                 info = f"score {near[0] + within[0]:.2f} / 2"
             speeds.append(env.scene["robot"].data.joint_vel[:, :5].abs().mean(dim=1).clone())
@@ -92,6 +98,12 @@ def main():
         print(f"held over 3 cm up for the whole last half second: {done.float().mean():.1%}")
         print(f"of those: height median {up[:, -25:].mean(1)[done].median():.1f} cm, tilt median {lean[:, -25:].mean(1)[done].median():.0f} deg")
         print(f"time to lift: median {when.nanmedian():.2f} s")
+        if carrying:
+            away, stands, blocks = torch.stack(carries).reshape(ATTEMPTS, steps, 3, ARMS)[:, :-1].unbind(dim=2)
+            placed = ((away < 0.1) & (stands > 0) & (grip > 0))[:, -25:].all(dim=1)
+            print(f"held in the volume over a standing stack for the whole last half second: {placed.float().mean():.1%} ("
+                  + ", ".join(f"{n} high: {placed[blocks[:, -1] == n].float().mean():.0%}" for n in (1, 2, 3))
+                  + f"); stack still standing: {stands[:, -1].mean():.1%}")
     else:
         print(f"score in last half second: mean {final.mean():.2f}, worst {final.min():.2f}, above 1.5: {(final > 1.5).float().mean():.0%}")
         print(f"time to pass 1.5: median {first.nanmedian():.2f} s")

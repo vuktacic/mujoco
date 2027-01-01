@@ -134,18 +134,20 @@ class JointNudge(ActionTerm):
 
 
 @cache
-def start_poses():
+def start_poses(clearance=START_CLEARANCE):
     """Random arm poses, in JOINTS order, that touch neither the arm itself nor a table raised by the clearance."""
     spec = arm_spec()
     spec.worldbody.add_geom(name="table", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[2, 2, 0.1],
-                            pos=[0, 0, START_CLEARANCE])
+                            pos=[0, 0, clearance])
     model = spec.compile()
     data = mujoco.MjData(model)
     joints = [model.joint(name) for name in JOINTS]
     where = [joint.qposadr[0] for joint in joints]
     low, high = np.array([joint.range for joint in joints]).T
     data.qpos[model.joint("gripper").qposadr[0]] = GRIP_OPEN
-    fixed = model.body("shoulder").id  # only turns on the spot, and always sits lower than the clearance
+    # These can't be raised above the clearance. The shoulder only turns on the spot, and the upper arm is
+    # hinged about 0.1 m up, close to the middle.
+    always_low = [model.body(name).id for name in (["shoulder", "upper_arm"] if clearance > 0.08 else ["shoulder"])]
 
     random, poses = np.random.default_rng(0), []
     while len(poses) < START_POSES:
@@ -154,14 +156,14 @@ def start_poses():
         mujoco.mj_comPos(model, data)
         mujoco.mj_collision(model, data)
         bodies = model.geom_bodyid[data.contact.geom]
-        if not np.any(~((bodies == fixed).any(axis=1) & (bodies == 0).any(axis=1))):
+        if np.all(np.isin(bodies, always_low).any(axis=1) & (bodies == 0).any(axis=1)):
             poses.append(data.qpos[where].copy())
     return np.array(poses)
 
 
-def place_arm_anyhow(env, env_ids):
+def place_arm_anyhow(env, env_ids, clearance=START_CLEARANCE):
     robot = env.scene["robot"]
-    poses = torch.tensor(start_poses(), device=env.device, dtype=torch.float)
+    poses = torch.tensor(start_poses(clearance), device=env.device, dtype=torch.float)
     angles = robot.data.default_joint_pos[env_ids].clone()
     joints = robot.find_joints(JOINTS, preserve_order=True)[0]
     angles[:, joints] = poses[torch.randint(len(poses), (len(env_ids),), device=env.device)]
