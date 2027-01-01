@@ -1,5 +1,8 @@
 """The whole job: everything in the carry task, plus points for putting the block down, letting go and backing away."""
 
+from functools import cache
+from pathlib import Path
+
 import torch
 from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.metrics_manager import MetricsTermCfg
@@ -21,7 +24,10 @@ from mjsims.reach_score import JAWS_OPEN
 SETTLE = 0.03  # metres from the resting spot where the settling points have dropped to about a quarter
 JUST_PLACED = 0.30  # share of attempts that start with the block already on the stack, so the ending is learned first
 AROUND_BLOCK = 0.25  # share that start with the open jaws around the loose block on the table, so grabbing is found early
-ENDING_SECONDS = 1.5  # and how long those last. Short, so more of the practice is about the ending itself.
+ENDING_SECONDS = 1.5  # and how long the ones from the ending last. Short, so more of the practice is about the ending itself.
+MOMENTS = Path(__file__).parents[2] / "logs/moments.pt"  # recorded moments from an earlier brain doing the job
+FROM_MOMENT = 0.0  # share of attempts that start from one of those
+MOMENT_SECONDS = 3.0  # and how long those last
 TWIST_FREE = 0.5  # share of the wrist's turning range that is free to use. A block looks the same every quarter turn.
 
 NEAR = 0.08  # metres from the jaws to the block where the steep closeness points have dropped to about a quarter
@@ -117,7 +123,7 @@ def already_stacked(env):
     if not hasattr(env, "_already_stacked"):
         env._already_stacked = torch.zeros(env.num_envs, device=env.device)
         env._stacked_for = torch.zeros(env.num_envs, device=env.device)
-        env._ending_only = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        env._time_limit = torch.zeros(env.num_envs, device=env.device)
     return env._already_stacked
 
 
@@ -125,9 +131,9 @@ def fell(env):
     return ~standing(env)
 
 
-def ending_over(env):
+def cut_short(env):
     already_stacked(env)
-    return env._ending_only & (env.episode_length_buf >= ENDING_SECONDS / env.step_dt)
+    return env.episode_length_buf >= env._time_limit / env.step_dt
 
 
 def overreach(env):
@@ -167,9 +173,46 @@ def close_up(env):
 # --- Starting, and going again ---
 
 
-def start_over(env, env_ids, just_placed, around_block):
+@cache
+def moments(device):
+    return torch.load(MOMENTS, map_location=device)
+
+
+def snapshot(env):
+    """Everything needed to pick up from this moment later. One row per arm."""
+    robot, term = env.scene["robot"].data, env.action_manager.get_term("joints")
+    rows = [robot.joint_pos, robot.joint_vel, term.commands(), stack_blocks(env)[:, None].float()]
+    for name in ("block", *STACK_NAMES):
+        block = env.scene[name].data
+        rows += [block.root_link_pos_w - env.scene.env_origins, block.root_link_quat_w, block.root_link_vel_w]
+    return torch.cat(rows, dim=1)
+
+
+def start_from_moment(env, env_ids):
+    rows = moments(env.device)
+    rows = rows[torch.randint(len(rows), (len(env_ids),), device=env.device)]
+    angles, speeds, commands, blocks, *objects = rows.split([6, 6, 6, 1, 13, 13, 13, 13], dim=1)
+    env.scene["robot"].write_joint_state_to_sim(angles, speeds, env_ids=env_ids)
+    env.start_commands[env_ids] = commands
+    stack_blocks(env)[env_ids] = blocks.squeeze(1).long()
+    for name, state in zip(("block", *STACK_NAMES), objects):
+        state = state.clone()
+        state[:, :3] += env.scene.env_origins[env_ids]
+        env.scene[name].write_root_state_to_sim(state, env_ids=env_ids)
+
+
+def start_over(env, env_ids, just_placed, around_block, from_moment):
     already_stacked(env)[env_ids] = 0
-    env._ending_only[env_ids] = place_everything(env, env_ids, just_placed, around_block)
+    ending = place_everything(env, env_ids, just_placed, around_block)
+    env._time_limit[env_ids] = torch.where(ending, ENDING_SECONDS, torch.inf)
+    if from_moment > 0:
+        if not hasattr(env, "start_commands"):
+            env.start_commands = torch.full((env.num_envs, 6), torch.nan, device=env.device)
+        env.start_commands[env_ids] = torch.nan
+        chosen = env_ids[torch.rand(len(env_ids), device=env.device) < from_moment]
+        if len(chosen):
+            start_from_moment(env, chosen)
+            env._time_limit[chosen] = MOMENT_SECONDS
     env._stacked_for[env_ids] = 0
 
 
@@ -210,7 +253,8 @@ def stack_env_cfg(play=False, in_a_row=False):
         group.terms["close_up"] = ObservationTermCfg(func=close_up)
     cfg.events["place_everything"] = EventTermCfg(func=start_over, mode="reset",
                                                   params={"just_placed": 0.0 if play else JUST_PLACED,
-                                                          "around_block": 0.0 if play else AROUND_BLOCK})
+                                                          "around_block": 0.0 if play else AROUND_BLOCK,
+                                                          "from_moment": 0.0 if play else FROM_MOMENT})
     points = {  # most it can earn, and how
         "closeness": (1.0, or_resting, {**hand, "func": reach_closeness}),
         "inside": (1.0, or_resting, {**hand, "func": reach_inside}),
@@ -230,7 +274,7 @@ def stack_env_cfg(play=False, in_a_row=False):
                        "pressing": cfg.rewards["pressing"], "overreach": RewardTermCfg(func=overreach, weight=-0.1),
                        "twist": RewardTermCfg(func=twist, weight=-1.0)}
     cfg.terminations["fell"] = TerminationTermCfg(func=fell)  # nothing left to win, and it loses all later points
-    cfg.terminations["ending_over"] = TerminationTermCfg(func=ending_over, time_out=True)
+    cfg.terminations["ending_over"] = TerminationTermCfg(func=cut_short, time_out=True)
     cfg.metrics = {"held": MetricsTermCfg(func=held, params=dict(hand)), "resting": MetricsTermCfg(func=resting), "stacked": MetricsTermCfg(func=stacked, params=dict(hand))}
     if in_a_row:
         best = sum(most for most, _, _ in points.values())

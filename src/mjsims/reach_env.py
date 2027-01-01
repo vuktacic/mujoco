@@ -135,6 +135,12 @@ class JointNudge(ActionTerm):
         self.actions[env_ids] = self.wasted[env_ids] = 0.0
         self.command[env_ids] = self._entity.data.joint_pos[env_ids][:, self.joints]
         self.jaw_command[env_ids] = GRIP_OPEN
+        given = getattr(self._env, "start_commands", None)  # attempts that pick up mid-job bring their own
+        if given is not None:
+            mine = given[env_ids]
+            use = ~mine.isnan().any(dim=1)
+            self.command[env_ids] = torch.where(use[:, None], mine[:, :-1], self.command[env_ids])
+            self.jaw_command[env_ids] = torch.where(use[:, None], mine[:, -1:], self.jaw_command[env_ids])
 
 
 # --- How each attempt starts ---
