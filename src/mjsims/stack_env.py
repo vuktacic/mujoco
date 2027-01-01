@@ -43,6 +43,14 @@ STILL, STILL_TURN = 0.03, 0.5  # metres and radians a second
 
 CLOSE_UP = 0.01  # metres. The other inputs are scaled for the whole table, where a few millimetres hardly show.
 
+# Too big a charge and it would rather hold the block for ever than risk placing it. Holding is worth about 44 points
+# over the next 2 s and stacked about 74, so with both charges placing pays off from about 72% success. Keep that below
+# what the brain manages on the tallest stack (83% when these were added).
+KNOCKED_OVER = 20.0  # points lost, once
+SHOVE_COST = 200.0  # points for each metre the stack is pushed. A clean placement moves it 0 to 6 mm, a fall about 60.
+SHOVE_FREE = 0.01  # metres a second the stack may move for free, for settling
+SHOVE_MOST = 0.5  # and the most that counts, so one violent moment can't swamp everything else
+
 # Several blocks in one attempt
 NEXT_AFTER = 15  # decisions (0.3 s) the block must stay stacked before the next one appears
 ANOTHER_SECONDS = 1.5  # a finished block pays this many seconds of full points at once
@@ -139,6 +147,19 @@ def another(env):
 
 def fell(env):
     return ~standing(env)
+
+
+def knocked_over(env):
+    """Once, when the stack falls."""
+    return fell(env) / env.step_dt
+
+
+def shoved(env):
+    """Speed of the fastest block in the stack, metres a second. Added up over time it's how far the stack got pushed."""
+    speeds = torch.stack([env.scene[name].data.root_link_lin_vel_w.norm(dim=1) for name in STACK_NAMES], dim=1)
+    part = torch.arange(TALLEST, device=env.device) < stack_blocks(env)[:, None]
+    speed = (speeds * part).amax(dim=1)
+    return torch.where(speed > SHOVE_FREE, speed, 0).clamp(max=SHOVE_MOST)
 
 
 def cut_short(env):
@@ -282,7 +303,9 @@ def stack_env_cfg(play=False, in_a_row=False):
     cfg.rewards = {name: RewardTermCfg(func=func, weight=most, params=dict(params))
                    for name, (most, func, params) in points.items()} | {
                        "pressing": cfg.rewards["pressing"], "overreach": RewardTermCfg(func=overreach, weight=-0.1),
-                       "twist": RewardTermCfg(func=twist, weight=-1.0)}
+                       "twist": RewardTermCfg(func=twist, weight=-1.0),
+                       "knocked_over": RewardTermCfg(func=knocked_over, weight=-KNOCKED_OVER),
+                       "shoved": RewardTermCfg(func=shoved, weight=-SHOVE_COST)}
     cfg.terminations["fell"] = TerminationTermCfg(func=fell)  # nothing left to win, and it loses all later points
     cfg.terminations["ending_over"] = TerminationTermCfg(func=cut_short, time_out=True)
     cfg.metrics = {"held": MetricsTermCfg(func=held, params=dict(hand)), "resting": MetricsTermCfg(func=resting), "stacked": MetricsTermCfg(func=stacked, params=dict(hand))}
