@@ -12,14 +12,14 @@ from mjlab.utils.lab_api.math import matrix_from_quat
 from mjsims.carry_env import (CARRY_FAR, FINISH_FAR, STACK_GAP, STACK_NAMES, TALLEST, _put_down, _random_spots,
                               carry_env_cfg, carry_rl_cfg, distance_to_zone, place_everything, spot, stack_blocks,
                               stack_top, standing)
-from mjsims.follow import BLOCK_HALF
-from mjsims.lift_env import (JAW_TOUCHES, JAWS_ON_BLOCK, LEVEL_NONE, TOUCH, grip, height, held, reach_closeness,
+from mjsims.follow import BLOCK_HALF, GRIP_CLOSED
+from mjsims.lift_env import (JAW_TOUCHES, LEVEL_NONE, TOUCH, grip, height, held, reach_closeness,
                              reach_inside, tilt)
 from mjsims.reach_env import BLOCK_FAR, BLOCK_NEAR, HAND, _hand_and_block, block_from_hand
 from mjsims.reach_score import JAWS_OPEN
 
 SETTLE = 0.03  # metres from the resting spot where the settling points have dropped to about a quarter
-JUST_PLACED = 0.20  # share of attempts that start with the block already on the stack, so the ending is learned first
+JUST_PLACED = 0.30  # share of attempts that start with the block already on the stack, so the ending is learned first
 
 # When the block counts as resting on the stack, whether or not the jaws are still around it
 REST_SIDE = 0.012  # metres off centre. Past 0.015 it would tip off.
@@ -91,10 +91,9 @@ def settle(env, asset_cfg=HAND):
 
 
 def let_go(env):
-    """Opening the jaws around a block that rests on the stack."""
-    robot = env.scene["robot"]
-    jaw = robot.data.joint_pos[:, robot.find_joints("gripper")[0]].squeeze(1)
-    return ((jaw - JAWS_ON_BLOCK) / (JAWS_OPEN - JAWS_ON_BLOCK)).clamp(0, 1) * resting(env)
+    """Opening the jaws around a block that rests on the stack. Goes by the command, so easing off the squeeze already pays."""
+    command = env.action_manager.get_term("joints").jaw_command.squeeze(1)
+    return ((command - GRIP_CLOSED) / (JAWS_OPEN - GRIP_CLOSED)).clamp(0, 1) * resting(env)
 
 
 def back_away(env, asset_cfg=HAND):
@@ -189,7 +188,7 @@ def stack_env_cfg(play=False, in_a_row=False):
         "carry": (2.0, carry, {**hand, "far": CARRY_FAR}),
         "finish": (3.0, carry, {**hand, "far": FINISH_FAR}),
         "settle": (6.0, settle, hand),
-        "let_go": (2.0, let_go, {}),
+        "let_go": (4.0, let_go, {}),
         "back_away": (3.0, back_away, hand),
         "stacked": (6.0, stacked, hand),
     }
@@ -211,6 +210,7 @@ def stack_rl_cfg():
     cfg = carry_rl_cfg()
     cfg.experiment_name = "stack"
     cfg.algorithm.entropy_coef = 0.0  # no pay for random moves. Placing needs a steady hand.
+    cfg.algorithm.desired_kl = 0.02  # how much the brain may change per round. Twice the usual, to learn faster.
     return cfg
 
 
