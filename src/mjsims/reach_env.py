@@ -45,6 +45,8 @@ SERVO_GAIN = 16
 FULL_FORCE = 2.94  # newton metres, 30 kg cm on the datasheet, same as the arm model
 SERVO_STIFFNESS = SERVO_GAIN * 0.166 * FULL_FORCE  # newton metres per radian
 
+MOST_LATE = 8  # physics steps a command can be held up, for reality.py
+
 # Pressing on the table costs 1 point for every 20 newtons, up to 2 points. A light touch is nearly free.
 PRESS_PER_POINT, PRESS_MOST = 20.0, 2.0
 
@@ -104,6 +106,11 @@ class JointNudge(ActionTerm):
         self.command = self._entity.data.default_joint_pos[:, self.joints].clone()
         self.jaw_command = torch.full((self.num_envs, 1), GRIP_OPEN, device=self.device)
         self.wasted = torch.zeros_like(self.actions)  # the part of each action the joint couldn't follow
+        self.earlier = torch.zeros(self.num_envs, 2, self.action_dim, device=self.device)  # the two actions before the last
+        # A real arm is late and has slack in its gears. Both are zero unless reality.py sets them.
+        self.late = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)  # physics steps
+        self.slack = torch.zeros(self.num_envs, len(JOINTS) + 1, device=self.device)  # radians each way
+        self.sent = torch.zeros(MOST_LATE + 1, self.num_envs, len(JOINTS) + 1, device=self.device)  # newest first
 
     @property
     def action_dim(self):
@@ -114,6 +121,7 @@ class JointNudge(ActionTerm):
         return self.actions
 
     def process_actions(self, actions):
+        self.earlier = torch.stack([self.actions, self.earlier[:, 0]], dim=1)
         self.actions[:] = actions
         nudges = actions.clamp(-1, 1) * self.biggest
         before = self.commands().clone()
@@ -127,8 +135,12 @@ class JointNudge(ActionTerm):
         return torch.cat([self.command, self.jaw_command], dim=1)[:, :self.action_dim]
 
     def apply_actions(self):
-        self._entity.set_joint_position_target(self.command, joint_ids=self.joints)
-        self._entity.set_joint_position_target(self.jaw_command, joint_ids=self.jaw)
+        self.sent = torch.cat([torch.cat([self.command, self.jaw_command], dim=1)[None], self.sent[:-1]])
+        arrived = self.sent[self.late, torch.arange(self.num_envs, device=self.device)]
+        angles = self._entity.data.joint_pos[:, self.joints + self.jaw]
+        gap = arrived - angles  # inside the slack, turning the motor doesn't move the joint
+        target = torch.where(self.slack > 0, angles + gap.sign() * (gap.abs() - self.slack).clamp(min=0), arrived)
+        self._entity.set_joint_position_target(target, joint_ids=self.joints + self.jaw)
 
     def reset(self, env_ids=None):
         env_ids = slice(None) if env_ids is None else env_ids
@@ -141,6 +153,8 @@ class JointNudge(ActionTerm):
             use = ~mine.isnan().any(dim=1)
             self.command[env_ids] = torch.where(use[:, None], mine[:, :-1], self.command[env_ids])
             self.jaw_command[env_ids] = torch.where(use[:, None], mine[:, -1:], self.jaw_command[env_ids])
+        self.earlier[env_ids] = 0.0
+        self.sent[:, env_ids] = torch.cat([self.command, self.jaw_command], dim=1)[env_ids]
 
 
 # --- How each attempt starts ---

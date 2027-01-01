@@ -13,13 +13,14 @@ from mjlab.tasks.registry import register_mjlab_task
 from mjlab.utils.lab_api.math import matrix_from_quat
 
 from mjsims.carry_env import (CARRY_FAR, FINISH_FAR, STACK_GAP, STACK_NAMES, TALLEST, _put_down, _random_spots,
-                              carry_env_cfg, carry_rl_cfg, distance_to_zone, place_everything, spot, stack_blocks,
+                              carry_env_cfg, carry_rl_cfg, distance_to_zone, place_everything, spot, stack_blocks, STANDING,
                               stack_top, standing)
 from mjsims.follow import BLOCK_HALF, GRIP_CLOSED
 from mjsims.lift_env import (JAW_TOUCHES, LEVEL_NONE, TOUCH, grip, height, held, reach_closeness,
                              reach_inside, tilt)
 from mjsims.reach_env import BLOCK_FAR, BLOCK_NEAR, HAND, _hand_and_block, block_from_hand
 from mjsims.reach_score import JAWS_OPEN
+from mjsims.reality import add_reality, eyes, strength
 
 SETTLE = 0.03  # metres from the resting spot where the settling points have dropped to about a quarter
 JUST_PLACED = 0.30  # share of attempts that start with the block already on the stack, so the ending is learned first
@@ -57,11 +58,20 @@ ANOTHER_SECONDS = 1.5  # a finished block pays this many seconds of full points 
 NEXT_FROM_HAND = 0.10  # metres from the hand where the next block may appear
 
 
+def _rests(away, tilted):
+    return ((away[:, :2].norm(dim=1) < REST_SIDE) & (away[:, 2] > -REST_LOW) & (away[:, 2] < REST_HIGH)
+            & (tilted < REST_TILT))
+
+
 def resting(env):
     """Is the block sitting on top of the standing stack?"""
-    away = env.scene["block"].data.root_link_pos_w - spot(env)
-    return ((away[:, :2].norm(dim=1) < REST_SIDE) & (away[:, 2] > -REST_LOW) & (away[:, 2] < REST_HIGH)
-            & (tilt(env) < REST_TILT) & standing(env))
+    return _rests(env.scene["block"].data.root_link_pos_w - spot(env), tilt(env)) & standing(env)
+
+
+def looks_resting(env, away, top, block_rot):
+    """The same question, answered from what the brain sees."""
+    tilted = torch.rad2deg(torch.acos(block_rot[:, 2].abs().amax(dim=1).clamp(max=1)))
+    return _rests(away, tilted) & (top[:, 2] - env.scene.env_origins[:, 2] > BLOCK_HALF * (2 * stack_blocks(env) - 1) - STANDING)
 
 
 def untouched(env):
@@ -186,6 +196,11 @@ def command_gap(env):
     return term.commands() - env.scene["robot"].data.joint_pos[:, term.joints + term.jaw]
 
 
+def earlier_actions(env):
+    """The two actions before the last one. With a delay, these may still be on their way to the servos."""
+    return env.action_manager.get_term("joints").earlier.flatten(1)
+
+
 def stack_rotation_from_hand(env, asset_cfg):
     """Which way the stack's top block is turned, as the hand sees it."""
     _, hand_rot, _, _ = _hand_and_block(env, asset_cfg)
@@ -270,18 +285,22 @@ def next_block(env, env_ids, asset_cfg):
     env._already_stacked[done] += 1
     env._stacked_for[done] = 0
     env._just_joined[done] = 1
+    eyes(env).misjudge(done, strength(env))
 
 
 # --- Putting it together ---
 
 
-def stack_env_cfg(play=False, in_a_row=False):
+def stack_env_cfg(play=False, in_a_row=False, real=True):
     cfg = carry_env_cfg(play)
     hand = {"asset_cfg": HAND}
     for group in cfg.observations.values():
         group.terms["stack_rotation"] = ObservationTermCfg(func=stack_rotation_from_hand, params=dict(hand))
         group.terms["command_gap"] = ObservationTermCfg(func=command_gap)
         group.terms["close_up"] = ObservationTermCfg(func=close_up)
+        group.terms["earlier_actions"] = ObservationTermCfg(func=earlier_actions)
+    if real:
+        add_reality(cfg, HAND, CLOSE_UP, looks_resting)
     cfg.events["place_everything"] = EventTermCfg(func=start_over, mode="reset",
                                                   params={"just_placed": 0.0 if play else JUST_PLACED,
                                                           "around_block": 0.0 if play else AROUND_BLOCK,
