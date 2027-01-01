@@ -246,6 +246,7 @@ def carry_env_cfg(play=False):
 def carry_rl_cfg():
     cfg = lift_rl_cfg()
     cfg.experiment_name = "carry"
+    cfg.algorithm.entropy_coef = 0.001  # pay for random moves. At 0.005 they kept growing and shook the block out of the volume.
     return cfg
 
 
