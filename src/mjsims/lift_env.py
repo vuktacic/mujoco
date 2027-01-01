@@ -29,16 +29,16 @@ def _jaw_touch(name, body):
 JAW_TOUCHES = (_jaw_touch("fixed_jaw_touch", "gripper"), _jaw_touch("moving_jaw_touch", "moving_jaw_so101_v1"))
 
 
-def between_jaws(env):
+def between_jaws(env, asset_cfg=HAND):
     """Is the block's centre in the space between the jaws?"""
     half = torch.tensor(GRASP_HALF, device=env.device, dtype=torch.float)
-    return (block_from_hand(env, HAND).abs() <= half).all(dim=1)
+    return (block_from_hand(env, asset_cfg).abs() <= half).all(dim=1)
 
 
-def held(env):
+def held(env, asset_cfg=HAND):
     """Is the block between the jaws with both of them touching it?"""
     fixed, moving = (env.scene[touch.name].data.force.norm(dim=2).squeeze(1) > TOUCH for touch in JAW_TOUCHES)
-    return between_jaws(env) & fixed & moving
+    return between_jaws(env, asset_cfg) & fixed & moving
 
 
 def height(env):
@@ -57,26 +57,26 @@ def tilt(env):
 # --- What earns points ---
 
 
-def reach(env, part):
+def reach(env, asset_cfg, part):
     """One part of the reach score. Closing the jaws loses it, unless the block is between them."""
-    return part * (_jaws_open(env) | between_jaws(env))
+    return part * (_jaws_open(env) | between_jaws(env, asset_cfg))
 
 
-def reach_closeness(env):
-    return reach(env, closeness(env, HAND, any_jaws=True))
+def reach_closeness(env, asset_cfg=HAND):
+    return reach(env, asset_cfg, closeness(env, asset_cfg, any_jaws=True))
 
 
-def reach_inside(env):
+def reach_inside(env, asset_cfg=HAND):
     # Shutting the jaws drags the block partly out of the see-through box, so a held block counts as fully inside.
-    return reach(env, torch.where(held(env), 1.0, inside(env, HAND, any_jaws=True)))
+    return reach(env, asset_cfg, torch.where(held(env, asset_cfg), 1.0, inside(env, asset_cfg, any_jaws=True)))
 
 
-def lift(env):
-    return (height(env) / LIFT_FULL).clamp(0, 1) * held(env)
+def lift(env, asset_cfg=HAND):
+    return (height(env) / LIFT_FULL).clamp(0, 1) * held(env, asset_cfg)
 
 
-def level(env):
-    return (1 - tilt(env) / LEVEL_NONE).clamp(min=0) * held(env) * (height(env) > LEVEL_FROM)
+def level(env, asset_cfg=HAND):
+    return (1 - tilt(env) / LEVEL_NONE).clamp(min=0) * held(env, asset_cfg) * (height(env) > LEVEL_FROM)
 
 
 def lift_env_cfg(play=False):
@@ -84,10 +84,10 @@ def lift_env_cfg(play=False):
     cfg.scene.sensors = (TABLE_PUSH, *JAW_TOUCHES)
     cfg.actions = {"joints": JointNudgeCfg(entity_name="robot", moves_jaws=True)}
     cfg.rewards = {
-        "closeness": RewardTermCfg(func=reach_closeness, weight=1.0),
-        "inside": RewardTermCfg(func=reach_inside, weight=1.0),
-        "lift": RewardTermCfg(func=lift, weight=2.0),
-        "level": RewardTermCfg(func=level, weight=1.0),
+        "closeness": RewardTermCfg(func=reach_closeness, weight=1.0, params={"asset_cfg": HAND}),
+        "inside": RewardTermCfg(func=reach_inside, weight=1.0, params={"asset_cfg": HAND}),
+        "lift": RewardTermCfg(func=lift, weight=2.0, params={"asset_cfg": HAND}),
+        "level": RewardTermCfg(func=level, weight=1.0, params={"asset_cfg": HAND}),
         "pressing": cfg.rewards["pressing"],
     }
     return cfg
