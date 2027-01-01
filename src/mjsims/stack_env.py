@@ -305,5 +305,5 @@ def stack_rl_cfg():
     return cfg
 
 
-register_mjlab_task(task_id="Mjsims-Stack", env_cfg=stack_env_cfg(), play_env_cfg=stack_env_cfg(play=True),
+register_mjlab_task(task_id="Mjsims-Stack", env_cfg=stack_env_cfg(), play_env_cfg=stack_env_cfg(play=True, in_a_row=True),
                     rl_cfg=stack_rl_cfg())
