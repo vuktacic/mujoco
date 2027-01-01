@@ -48,14 +48,14 @@ EPISODE_SECONDS = 6.0
 
 
 @cache
-def let_go_starts():
+def let_go_starts(tallest=TALLEST):
     """Poses with the open jaws over a stack, and the stack that fits under each one.
 
     Returns joint angles in JOINTS order, then the top block's x, y and turn, and the number of blocks.
     It picks a pose first and puts the stack under the hand, which needs no solving for joint angles.
     """
     random, found = np.random.default_rng(1), []
-    for blocks in range(1, TALLEST + 1):
+    for blocks in range(1, tallest + 1):
         spec = arm_spec()
         spec.worldbody.add_geom(name="table", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[2, 2, 0.1])
         stack = spec.worldbody.add_body(name="stack", mocap=True)
@@ -70,7 +70,7 @@ def let_go_starts():
         hand = model.site("gripperframe").id
         top = BLOCK_HALF * (2 * blocks - 1)
         count = 0
-        while count < LET_GO_POSES // TALLEST:
+        while count < LET_GO_POSES // tallest:
             angles = random.uniform(low, high)
             # These three joints add up to the hand's tip, so choose the last one to point the fingers down
             angles[3] = np.radians(90 + random.uniform(-LET_GO_LEAN, LET_GO_LEAN)) - angles[1] - angles[2]
@@ -123,18 +123,28 @@ def _put_down(env, env_ids, name, place, turn, level):
     env.scene[name].write_root_state_to_sim(state, env_ids=env_ids)
 
 
-def place_everything(env, env_ids):
-    """Pose the arm, build a slightly crooked stack of random height, and put the loose block somewhere clear of it."""
+def place_everything(env, env_ids, just_placed=0.0):
+    """Pose the arm, build a slightly crooked stack of random height, and put the loose block somewhere clear of it.
+
+    just_placed: share of attempts where the loose block starts on top of the stack, inside the open jaws.
+    """
     n = len(env_ids)
     place_arm_anyhow(env, env_ids, clearance=START_ABOVE_STACK)
     blocks = torch.randint(1, TALLEST + 1, (n,), device=env.device)
     place = _random_spots(env, (n,), STACK_NEAR, STACK_FAR)
     turn = _either_way(env, (n,), torch.pi / 4)
 
-    let_go = torch.rand(n, device=env.device) < JUST_LET_GO
-    starts = torch.tensor(let_go_starts(), device=env.device, dtype=torch.float)
-    start = starts[torch.randint(len(starts), (n,), device=env.device)]
+    chance = torch.rand(n, device=env.device)
+    let_go, placed = chance < JUST_LET_GO + just_placed, chance < just_placed
+    starts = torch.tensor(let_go_starts(TALLEST + (just_placed > 0)), device=env.device, dtype=torch.float)
+    # The loose block needs one under it, and a stack has at most TALLEST, so they use different heights
+    start = starts[starts[:, 8] <= TALLEST]
+    start = start[torch.randint(len(start), (n,), device=env.device)]
+    if just_placed > 0:
+        on_top = starts[starts[:, 8] > 1]
+        start[placed] = on_top[torch.randint(len(on_top), (n,), device=env.device)][placed]
     place[let_go], turn[let_go], blocks[let_go] = start[let_go, 5:7], start[let_go, 7], start[let_go, 8].long()
+    blocks[placed] -= 1  # the top one is the loose block
     robot = env.scene["robot"]
     angles = robot.data.joint_pos[env_ids].clone()
     joints = robot.find_joints(JOINTS, preserve_order=True)[0]
@@ -155,8 +165,10 @@ def place_everything(env, env_ids):
     # Try 32 places for the loose block and take the first that is clear of the stack
     tries = _random_spots(env, (n, 32), BLOCK_NEAR, BLOCK_FAR)
     clear = (tries - place[:, None]).norm(dim=2) > STACK_GAP
-    _put_down(env, env_ids, "block", tries[torch.arange(n, device=env.device), clear.int().argmax(dim=1)],
-              _either_way(env, (n,), torch.pi / 4), 0)
+    spots, turns = tries[torch.arange(n, device=env.device), clear.int().argmax(dim=1)], _either_way(env, (n,), torch.pi / 4)
+    on_stack = place + _either_way(env, (n, 2), CROOKED_SHIFT)
+    _put_down(env, env_ids, "block", torch.where(placed[:, None], on_stack, spots), torch.where(placed, turn, turns),
+              blocks * placed)
 
 
 # --- Where the block should go ---

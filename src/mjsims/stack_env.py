@@ -18,12 +18,13 @@ from mjsims.lift_env import (JAW_TOUCHES, JAWS_ON_BLOCK, LEVEL_NONE, TOUCH, grip
 from mjsims.reach_env import BLOCK_FAR, BLOCK_NEAR, HAND, _hand_and_block, block_from_hand
 from mjsims.reach_score import JAWS_OPEN
 
-SETTLE = 0.015  # metres from the resting spot where the settling points have dropped to about a quarter
+SETTLE = 0.03  # metres from the resting spot where the settling points have dropped to about a quarter
+JUST_PLACED = 0.20  # share of attempts that start with the block already on the stack, so the ending is learned first
 
 # When the block counts as resting on the stack, whether or not the jaws are still around it
 REST_SIDE = 0.012  # metres off centre. Past 0.015 it would tip off.
-REST_LOW, REST_HIGH = 0.003, 0.004  # metres below and above the height where it rests
-REST_TILT = 10.0  # degrees
+REST_LOW, REST_HIGH = 0.003, 0.006  # metres below and above the height where it rests
+REST_TILT = 20.0  # degrees. Once let go, it drops flat.
 
 CLEAR_FULL = 0.08  # metres between the middle of the jaws and the block for full backing-away points
 CLEAR_ENOUGH = 0.06  # metres, so the fingertips are off the block
@@ -126,8 +127,8 @@ def stack_rotation_from_hand(env, asset_cfg):
 # --- Starting, and going again ---
 
 
-def start_over(env, env_ids):
-    place_everything(env, env_ids)
+def start_over(env, env_ids, just_placed):
+    place_everything(env, env_ids, just_placed)
     already_stacked(env)[env_ids] = 0
     env._stacked_for[env_ids] = 0
 
@@ -165,7 +166,8 @@ def stack_env_cfg(play=False, in_a_row=False):
     hand = {"asset_cfg": HAND}
     for group in cfg.observations.values():
         group.terms["stack_rotation"] = ObservationTermCfg(func=stack_rotation_from_hand, params=dict(hand))
-    cfg.events["place_everything"] = EventTermCfg(func=start_over, mode="reset")
+    cfg.events["place_everything"] = EventTermCfg(func=start_over, mode="reset",
+                                                  params={"just_placed": 0.0 if play else JUST_PLACED})
     points = {  # most it can earn, and how
         "closeness": (1.0, or_resting, {**hand, "func": reach_closeness}),
         "inside": (1.0, or_resting, {**hand, "func": reach_inside}),
@@ -174,7 +176,7 @@ def stack_env_cfg(play=False, in_a_row=False):
         "level": (1.0, level, hand),
         "carry": (2.0, carry, {**hand, "far": CARRY_FAR}),
         "finish": (3.0, carry, {**hand, "far": FINISH_FAR}),
-        "settle": (3.0, settle, hand),
+        "settle": (6.0, settle, hand),
         "let_go": (2.0, let_go, {}),
         "back_away": (3.0, back_away, hand),
         "stacked": (6.0, stacked, hand),
@@ -195,6 +197,7 @@ def stack_env_cfg(play=False, in_a_row=False):
 def stack_rl_cfg():
     cfg = carry_rl_cfg()
     cfg.experiment_name = "stack"
+    cfg.algorithm.entropy_coef = 0.0  # no pay for random moves. Placing needs a steady hand.
     return cfg
 
 
