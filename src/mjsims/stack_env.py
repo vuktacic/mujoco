@@ -30,6 +30,8 @@ CLEAR_FULL = 0.08  # metres between the middle of the jaws and the block for ful
 CLEAR_ENOUGH = 0.06  # metres, so the fingertips are off the block
 STILL, STILL_TURN = 0.03, 0.5  # metres and radians a second
 
+CLOSE_UP = 0.01  # metres. The other inputs are scaled for the whole table, where a few millimetres hardly show.
+
 # Several blocks in one attempt
 NEXT_AFTER = 15  # decisions (0.3 s) the block must stay stacked before the next one appears
 NEXT_FROM_HAND = 0.10  # metres from the hand where the next block may appear
@@ -134,6 +136,12 @@ def stack_rotation_from_hand(env, asset_cfg):
     return (hand_rot.transpose(1, 2) @ matrix_from_quat(top))[:, :, :2].flatten(1)
 
 
+def close_up(env):
+    """The block's place relative to its resting spot, magnified for the last centimetre, and whether it counts as resting."""
+    away = env.scene["block"].data.root_link_pos_w - spot(env)
+    return torch.cat([torch.tanh(away / CLOSE_UP), resting(env)[:, None].float()], dim=1)
+
+
 # --- Starting, and going again ---
 
 
@@ -177,6 +185,7 @@ def stack_env_cfg(play=False, in_a_row=False):
     for group in cfg.observations.values():
         group.terms["stack_rotation"] = ObservationTermCfg(func=stack_rotation_from_hand, params=dict(hand))
         group.terms["command_gap"] = ObservationTermCfg(func=command_gap)
+        group.terms["close_up"] = ObservationTermCfg(func=close_up)
     cfg.events["place_everything"] = EventTermCfg(func=start_over, mode="reset",
                                                   params={"just_placed": 0.0 if play else JUST_PLACED})
     points = {  # most it can earn, and how
