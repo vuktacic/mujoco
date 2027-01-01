@@ -5,7 +5,7 @@ from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.tasks.registry import register_mjlab_task
 
-from mjsims.follow import BLOCK_HALF
+from mjsims.follow import BLOCK_HALF, GRIP_OPEN
 from mjsims.reach_env import (HAND, TABLE_PUSH, JointNudgeCfg, _jaws_open, block_from_hand, closeness, inside,
                               reach_env_cfg, reach_rl_cfg)
 from mjsims.reach_score import GRASP_HALF
@@ -13,6 +13,7 @@ from mjsims.reach_score import GRASP_HALF
 LIFT_FULL = 0.10  # metres off the table for full lift points. Temporary: carrying will aim for a spot instead.
 LEVEL_FROM = 0.03  # metres off the table before keeping level counts
 LEVEL_NONE = 45.0  # degrees of tilt where the level points run out
+JAWS_ON_BLOCK = 0.16  # radians, the jaw angle when they are shut on a block
 TOUCH = 0.5  # newtons from a jaw before it counts as touching the block
 
 
@@ -71,6 +72,14 @@ def reach_inside(env, asset_cfg=HAND):
     return reach(env, asset_cfg, torch.where(held(env, asset_cfg), 1.0, inside(env, asset_cfg, any_jaws=True)))
 
 
+def grip(env, asset_cfg=HAND):
+    """Grows as the jaws close around a block, and is full once both touch it. A trail from reaching to lifting."""
+    robot = env.scene["robot"]
+    jaw = robot.data.joint_pos[:, robot.find_joints("gripper")[0]].squeeze(1)
+    closed = ((GRIP_OPEN - jaw) / (GRIP_OPEN - JAWS_ON_BLOCK)).clamp(0, 1)
+    return torch.where(held(env, asset_cfg), 1.0, closed * between_jaws(env, asset_cfg))
+
+
 def lift(env, asset_cfg=HAND):
     return (height(env) / LIFT_FULL).clamp(0, 1) * held(env, asset_cfg)
 
@@ -86,6 +95,7 @@ def lift_env_cfg(play=False):
     cfg.rewards = {
         "closeness": RewardTermCfg(func=reach_closeness, weight=1.0, params={"asset_cfg": HAND}),
         "inside": RewardTermCfg(func=reach_inside, weight=1.0, params={"asset_cfg": HAND}),
+        "grip": RewardTermCfg(func=grip, weight=1.0, params={"asset_cfg": HAND}),
         "lift": RewardTermCfg(func=lift, weight=2.0, params={"asset_cfg": HAND}),
         "level": RewardTermCfg(func=level, weight=1.0, params={"asset_cfg": HAND}),
         "pressing": cfg.rewards["pressing"],
