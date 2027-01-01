@@ -103,6 +103,7 @@ class JointNudge(ActionTerm):
         self.actions = torch.zeros(self.num_envs, len(JOINTS) + cfg.moves_jaws, device=self.device)
         self.command = self._entity.data.default_joint_pos[:, self.joints].clone()
         self.jaw_command = torch.full((self.num_envs, 1), GRIP_OPEN, device=self.device)
+        self.wasted = torch.zeros_like(self.actions)  # the part of each action the joint couldn't follow
 
     @property
     def action_dim(self):
@@ -115,9 +116,15 @@ class JointNudge(ActionTerm):
     def process_actions(self, actions):
         self.actions[:] = actions
         nudges = actions.clamp(-1, 1) * self.biggest
+        before = self.commands().clone()
         self.command[:] = torch.clamp(self.command + nudges[:, :len(JOINTS)], self.low, self.high)
         if self.cfg.moves_jaws:
             self.jaw_command[:] = (self.jaw_command + nudges[:, len(JOINTS):]).clamp(GRIP_CLOSED, GRIP_OPEN)
+        self.wasted[:] = actions - (self.commands() - before) / self.biggest
+
+    def commands(self):
+        """The angles the joints are told to go to, in action order."""
+        return torch.cat([self.command, self.jaw_command], dim=1)[:, :self.action_dim]
 
     def apply_actions(self):
         self._entity.set_joint_position_target(self.command, joint_ids=self.joints)
@@ -125,7 +132,7 @@ class JointNudge(ActionTerm):
 
     def reset(self, env_ids=None):
         env_ids = slice(None) if env_ids is None else env_ids
-        self.actions[env_ids] = 0.0
+        self.actions[env_ids] = self.wasted[env_ids] = 0.0
         self.command[env_ids] = self._entity.data.joint_pos[env_ids][:, self.joints]
         self.jaw_command[env_ids] = GRIP_OPEN
 

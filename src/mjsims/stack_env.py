@@ -113,7 +113,18 @@ def fell(env):
     return ~standing(env)
 
 
+def overreach(env):
+    """Asking a joint to go faster than it can, or past its limit. Free, it drifts far past, where small tries do nothing."""
+    return env.action_manager.get_term("joints").wasted.square().sum(dim=1)
+
+
 # --- What it sees, on top of the carry task ---
+
+
+def command_gap(env):
+    """How far each joint's command is from where the joint is. It shows how hard the jaws squeeze and how much the arm sags."""
+    term = env.action_manager.get_term("joints")
+    return term.commands() - env.scene["robot"].data.joint_pos[:, term.joints + term.jaw]
 
 
 def stack_rotation_from_hand(env, asset_cfg):
@@ -166,6 +177,7 @@ def stack_env_cfg(play=False, in_a_row=False):
     hand = {"asset_cfg": HAND}
     for group in cfg.observations.values():
         group.terms["stack_rotation"] = ObservationTermCfg(func=stack_rotation_from_hand, params=dict(hand))
+        group.terms["command_gap"] = ObservationTermCfg(func=command_gap)
     cfg.events["place_everything"] = EventTermCfg(func=start_over, mode="reset",
                                                   params={"just_placed": 0.0 if play else JUST_PLACED})
     points = {  # most it can earn, and how
@@ -182,7 +194,8 @@ def stack_env_cfg(play=False, in_a_row=False):
         "stacked": (6.0, stacked, hand),
     }
     cfg.rewards = {name: RewardTermCfg(func=func, weight=most, params=dict(params))
-                   for name, (most, func, params) in points.items()} | {"pressing": cfg.rewards["pressing"]}
+                   for name, (most, func, params) in points.items()} | {
+                       "pressing": cfg.rewards["pressing"], "overreach": RewardTermCfg(func=overreach, weight=-0.1)}
     cfg.terminations["fell"] = TerminationTermCfg(func=fell)  # nothing left to win, and it loses all later points
     cfg.metrics = {"resting": MetricsTermCfg(func=resting), "stacked": MetricsTermCfg(func=stacked, params=dict(hand))}
     if in_a_row:
