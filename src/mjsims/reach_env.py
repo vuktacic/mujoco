@@ -29,7 +29,7 @@ from mjlab.terrains import TerrainEntityCfg
 from mjlab.utils.lab_api.math import matrix_from_quat
 from mjlab.viewer import ViewerConfig
 
-from mjsims.follow import BLOCK_HALF, GRIP_OPEN, HOME, JOINTS, MAX_JOINT_SPEED
+from mjsims.follow import BLOCK_HALF, GRIP_CLOSED, GRIP_OPEN, HOME, JOINTS, MAX_JOINT_SPEED
 from mjsims.reach_score import _SAMPLES, FAR, GRASP_CENTRE, GRASP_HALF, JAWS_OPEN, draw_grasp_space
 
 ARM_XML = Path(__file__).parents[2] / "models/robotstudio_so101/so101.xml"
@@ -84,7 +84,9 @@ def block_spec():
 
 @dataclass(kw_only=True)
 class JointNudgeCfg(ActionTermCfg):
-    """Each action turns the commanded angle of each arm joint a little. The jaws are held open."""
+    """Each action turns the commanded angle of each arm joint a little. The jaws are held open, or get an action too."""
+
+    moves_jaws: bool = False
 
     def build(self, env):
         return JointNudge(self, env)
@@ -98,13 +100,13 @@ class JointNudge(ActionTerm):
         limits = self._entity.data.soft_joint_pos_limits[:, self.joints]
         self.low, self.high = limits[..., 0], limits[..., 1]
         self.biggest = MAX_JOINT_SPEED * env.step_dt  # radians per action
-        self.actions = torch.zeros(self.num_envs, len(JOINTS), device=self.device)
+        self.actions = torch.zeros(self.num_envs, len(JOINTS) + cfg.moves_jaws, device=self.device)
         self.command = self._entity.data.default_joint_pos[:, self.joints].clone()
         self.jaw_command = torch.full((self.num_envs, 1), GRIP_OPEN, device=self.device)
 
     @property
     def action_dim(self):
-        return len(JOINTS)
+        return self.actions.shape[1]
 
     @property
     def raw_action(self):
@@ -112,8 +114,10 @@ class JointNudge(ActionTerm):
 
     def process_actions(self, actions):
         self.actions[:] = actions
-        nudged = self.command + actions.clamp(-1, 1) * self.biggest
-        self.command[:] = torch.clamp(nudged, self.low, self.high)
+        nudges = actions.clamp(-1, 1) * self.biggest
+        self.command[:] = torch.clamp(self.command + nudges[:, :len(JOINTS)], self.low, self.high)
+        if self.cfg.moves_jaws:
+            self.jaw_command[:] = (self.jaw_command + nudges[:, len(JOINTS):]).clamp(GRIP_CLOSED, GRIP_OPEN)
 
     def apply_actions(self):
         self._entity.set_joint_position_target(self.command, joint_ids=self.joints)
@@ -123,6 +127,7 @@ class JointNudge(ActionTerm):
         env_ids = slice(None) if env_ids is None else env_ids
         self.actions[env_ids] = 0.0
         self.command[env_ids] = self._entity.data.joint_pos[env_ids][:, self.joints]
+        self.jaw_command[env_ids] = GRIP_OPEN
 
 
 # --- How each attempt starts ---
@@ -215,18 +220,18 @@ def _jaws_open(env):
     return robot.data.joint_pos[:, robot.find_joints("gripper")[0]].squeeze(1) >= JAWS_OPEN
 
 
-def closeness(env, asset_cfg):
+def closeness(env, asset_cfg, any_jaws=False):
     distance = block_from_hand(env, asset_cfg).norm(dim=1)
-    return (1 - distance / FAR).clamp(min=0) * _jaws_open(env)
+    return (1 - distance / FAR).clamp(min=0) * (any_jaws | _jaws_open(env))
 
 
-def inside(env, asset_cfg):
+def inside(env, asset_cfg, any_jaws=False):
     _, hand_rot, _, block_rot = _hand_and_block(env, asset_cfg)
     samples = torch.tensor(_SAMPLES * BLOCK_HALF, device=env.device, dtype=torch.float)
     turn = hand_rot.transpose(1, 2) @ block_rot
     points = block_from_hand(env, asset_cfg)[:, None] + torch.einsum("nij,kj->nki", turn, samples)
     half = torch.tensor(GRASP_HALF, device=env.device, dtype=torch.float)
-    return (points.abs() <= half).all(dim=2).float().mean(dim=1) * _jaws_open(env)
+    return (points.abs() <= half).all(dim=2).float().mean(dim=1) * (any_jaws | _jaws_open(env))
 
 
 TABLE_PUSH = ContactSensorCfg(
