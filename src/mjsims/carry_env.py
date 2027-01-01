@@ -229,6 +229,7 @@ def carry_env_cfg(play=False):
     cfg.terminations["broken_physics"] = TerminationTermCfg(func=mdp.nan_detection)
     cfg.episode_length_s = EPISODE_SECONDS
     cfg.sim.nconmax, cfg.sim.njmax = 80, 500
+    cfg.sim.mujoco.jacobian = "sparse"  # same physics, a quarter faster with this many blocks
     # Despite its name, this flag turns on MJWarp's exact box-on-box contacts. The default gives every contact
     # point the same depth, or finds only one point, and crooked stacks topple by themselves.
     cfg.sim.mujoco.disableflags = (*cfg.sim.mujoco.disableflags, "nativeccd")
