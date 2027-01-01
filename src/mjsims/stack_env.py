@@ -1,0 +1,202 @@
+"""The whole job: everything in the carry task, plus points for putting the block down, letting go and backing away."""
+
+import torch
+from mjlab.managers.event_manager import EventTermCfg
+from mjlab.managers.metrics_manager import MetricsTermCfg
+from mjlab.managers.observation_manager import ObservationTermCfg
+from mjlab.managers.reward_manager import RewardTermCfg
+from mjlab.managers.termination_manager import TerminationTermCfg
+from mjlab.tasks.registry import register_mjlab_task
+from mjlab.utils.lab_api.math import matrix_from_quat
+
+from mjsims.carry_env import (CARRY_FAR, FINISH_FAR, STACK_GAP, STACK_NAMES, TALLEST, _put_down, _random_spots,
+                              carry_env_cfg, carry_rl_cfg, distance_to_zone, place_everything, spot, stack_blocks,
+                              stack_top, standing)
+from mjsims.follow import BLOCK_HALF
+from mjsims.lift_env import (JAW_TOUCHES, JAWS_ON_BLOCK, LEVEL_NONE, TOUCH, grip, height, held, reach_closeness,
+                             reach_inside, tilt)
+from mjsims.reach_env import BLOCK_FAR, BLOCK_NEAR, HAND, _hand_and_block, block_from_hand
+from mjsims.reach_score import JAWS_OPEN
+
+SETTLE = 0.015  # metres from the resting spot where the settling points have dropped to about a quarter
+
+# When the block counts as resting on the stack, whether or not the jaws are still around it
+REST_SIDE = 0.012  # metres off centre. Past 0.015 it would tip off.
+REST_LOW, REST_HIGH = 0.003, 0.004  # metres below and above the height where it rests
+REST_TILT = 10.0  # degrees
+
+CLEAR_FULL = 0.08  # metres between the middle of the jaws and the block for full backing-away points
+CLEAR_ENOUGH = 0.06  # metres, so the fingertips are off the block
+STILL, STILL_TURN = 0.03, 0.5  # metres and radians a second
+
+# Several blocks in one attempt
+NEXT_AFTER = 15  # decisions (0.3 s) the block must stay stacked before the next one appears
+NEXT_FROM_HAND = 0.10  # metres from the hand where the next block may appear
+
+
+def resting(env):
+    """Is the block sitting on top of the standing stack?"""
+    away = env.scene["block"].data.root_link_pos_w - spot(env)
+    return ((away[:, :2].norm(dim=1) < REST_SIDE) & (away[:, 2] > -REST_LOW) & (away[:, 2] < REST_HIGH)
+            & (tilt(env) < REST_TILT) & standing(env))
+
+
+def untouched(env):
+    """Is neither jaw touching the block?"""
+    return torch.stack([env.scene[touch.name].data.force.norm(dim=2).squeeze(1) < TOUCH
+                        for touch in JAW_TOUCHES]).all(dim=0)
+
+
+def hand_away(env, asset_cfg=HAND):
+    return block_from_hand(env, asset_cfg).norm(dim=1)
+
+
+def stacked(env, asset_cfg=HAND):
+    """The strict test: resting on the stack by itself, nearly still, with the hand clear of it."""
+    block = env.scene["block"].data
+    still = (block.root_link_lin_vel_w.norm(dim=1) < STILL) & (block.root_link_ang_vel_w.norm(dim=1) < STILL_TURN)
+    return resting(env) & untouched(env) & still & (hand_away(env, asset_cfg) > CLEAR_ENOUGH)
+
+
+# --- What earns points. Resting on the stack keeps everything earned by holding, so letting go never costs anything. ---
+
+
+def or_resting(env, asset_cfg, func):
+    """Another task's points, kept in full once the block rests on the stack."""
+    return torch.where(resting(env), 1.0, func(env, asset_cfg))
+
+
+def _in_place(env, asset_cfg):
+    return held(env, asset_cfg) | resting(env)
+
+
+def lift(env, asset_cfg=HAND):
+    return (height(env) / (2 * BLOCK_HALF * stack_blocks(env))).clamp(0, 1) * _in_place(env, asset_cfg)
+
+
+def level(env, asset_cfg=HAND):
+    return (1 - tilt(env) / LEVEL_NONE).clamp(min=0) * _in_place(env, asset_cfg) * (height(env) > BLOCK_HALF)
+
+
+def carry(env, asset_cfg, far):
+    """A straight line, full in the volume above the stack."""
+    return (1 - distance_to_zone(env) / far).clamp(min=0) * _in_place(env, asset_cfg) * standing(env)
+
+
+def settle(env, asset_cfg=HAND):
+    """Peaks at the resting spot itself, and gets steep close to it."""
+    away = (env.scene["block"].data.root_link_pos_w - spot(env)).norm(dim=1)
+    return (1 - torch.tanh(away / SETTLE)) * _in_place(env, asset_cfg) * standing(env)
+
+
+def let_go(env):
+    """Opening the jaws around a block that rests on the stack."""
+    robot = env.scene["robot"]
+    jaw = robot.data.joint_pos[:, robot.find_joints("gripper")[0]].squeeze(1)
+    return ((jaw - JAWS_ON_BLOCK) / (JAWS_OPEN - JAWS_ON_BLOCK)).clamp(0, 1) * resting(env)
+
+
+def back_away(env, asset_cfg=HAND):
+    return (hand_away(env, asset_cfg) / CLEAR_FULL).clamp(0, 1) * resting(env) * untouched(env)
+
+
+def already_stacked(env):
+    """Blocks stacked earlier in this attempt. They keep paying, so a new block never feels like a loss."""
+    if not hasattr(env, "_already_stacked"):
+        env._already_stacked = torch.zeros(env.num_envs, device=env.device)
+        env._stacked_for = torch.zeros(env.num_envs, device=env.device)
+    return env._already_stacked
+
+
+def fell(env):
+    return ~standing(env)
+
+
+# --- What it sees, on top of the carry task ---
+
+
+def stack_rotation_from_hand(env, asset_cfg):
+    """Which way the stack's top block is turned, as the hand sees it."""
+    _, hand_rot, _, _ = _hand_and_block(env, asset_cfg)
+    turns = torch.stack([env.scene[name].data.root_link_quat_w for name in STACK_NAMES], dim=1)
+    top = turns[torch.arange(env.num_envs, device=env.device), stack_blocks(env) - 1]
+    return (hand_rot.transpose(1, 2) @ matrix_from_quat(top))[:, :, :2].flatten(1)
+
+
+# --- Starting, and going again ---
+
+
+def start_over(env, env_ids):
+    place_everything(env, env_ids)
+    already_stacked(env)[env_ids] = 0
+    env._stacked_for[env_ids] = 0
+
+
+def next_block(env, env_ids, asset_cfg):
+    """Once the block has stayed stacked for a moment, count it as part of the stack and put out another one."""
+    already_stacked(env)
+    env._stacked_for[:] = torch.where(stacked(env, asset_cfg), env._stacked_for + 1, 0)
+    done = ((env._stacked_for >= NEXT_AFTER) & (stack_blocks(env) < TALLEST)).nonzero().flatten()
+    if len(done) == 0:
+        return
+    block, top, blocks = env.scene["block"].data, stack_top(env)[done], stack_blocks(env)[done]
+    state = torch.zeros(len(done), 13, device=env.device)
+    state[:, :3], state[:, 3:7] = block.root_link_pos_w[done], block.root_link_quat_w[done]
+    hand = env.scene["robot"].data.site_pos_w[done][:, asset_cfg.site_ids].squeeze(1)[:, :2] - env.scene.env_origins[done, :2]
+    place = top[:, :2] - env.scene.env_origins[done, :2]
+    for level in range(1, TALLEST):  # a waiting stack block takes the place of the one just stacked
+        mine = blocks == level
+        if mine.any():
+            env.scene[STACK_NAMES[level]].write_root_state_to_sim(state[mine], env_ids=done[mine])
+    tries = _random_spots(env, (len(done), 64), BLOCK_NEAR, BLOCK_FAR)
+    clear = ((tries - place[:, None]).norm(dim=2) > STACK_GAP) & ((tries - hand[:, None]).norm(dim=2) > NEXT_FROM_HAND)
+    turn = (torch.rand(len(done), device=env.device) - 0.5) * torch.pi / 2
+    _put_down(env, done, "block", tries[torch.arange(len(done), device=env.device), clear.int().argmax(dim=1)], turn, 0)
+    stack_blocks(env)[done] += 1
+    env._already_stacked[done] += 1
+    env._stacked_for[done] = 0
+
+
+# --- Putting it together ---
+
+
+def stack_env_cfg(play=False, in_a_row=False):
+    cfg = carry_env_cfg(play)
+    hand = {"asset_cfg": HAND}
+    for group in cfg.observations.values():
+        group.terms["stack_rotation"] = ObservationTermCfg(func=stack_rotation_from_hand, params=dict(hand))
+    cfg.events["place_everything"] = EventTermCfg(func=start_over, mode="reset")
+    points = {  # most it can earn, and how
+        "closeness": (1.0, or_resting, {**hand, "func": reach_closeness}),
+        "inside": (1.0, or_resting, {**hand, "func": reach_inside}),
+        "grip": (1.0, or_resting, {**hand, "func": grip}),
+        "lift": (2.0, lift, hand),
+        "level": (1.0, level, hand),
+        "carry": (2.0, carry, {**hand, "far": CARRY_FAR}),
+        "finish": (3.0, carry, {**hand, "far": FINISH_FAR}),
+        "settle": (3.0, settle, hand),
+        "let_go": (2.0, let_go, {}),
+        "back_away": (3.0, back_away, hand),
+        "stacked": (6.0, stacked, hand),
+    }
+    cfg.rewards = {name: RewardTermCfg(func=func, weight=most, params=dict(params))
+                   for name, (most, func, params) in points.items()} | {"pressing": cfg.rewards["pressing"]}
+    cfg.terminations["fell"] = TerminationTermCfg(func=fell)  # nothing left to win, and it loses all later points
+    cfg.metrics = {"resting": MetricsTermCfg(func=resting), "stacked": MetricsTermCfg(func=stacked, params=dict(hand))}
+    if in_a_row:
+        best = sum(most for most, _, _ in points.values())
+        cfg.rewards["already_stacked"] = RewardTermCfg(func=already_stacked, weight=best)
+        cfg.events["next_block"] = EventTermCfg(func=next_block, mode="step", params=dict(hand))
+        cfg.metrics["already_stacked"] = MetricsTermCfg(func=already_stacked)
+        cfg.episode_length_s = 12.0
+    return cfg
+
+
+def stack_rl_cfg():
+    cfg = carry_rl_cfg()
+    cfg.experiment_name = "stack"
+    return cfg
+
+
+register_mjlab_task(task_id="Mjsims-Stack", env_cfg=stack_env_cfg(), play_env_cfg=stack_env_cfg(play=True),
+                    rl_cfg=stack_rl_cfg())

@@ -5,7 +5,8 @@ import sys
 from pathlib import Path
 
 RUNS = Path(__file__).parents[2] / "logs/rsl_rl"
-TASKS = {"reach": "Mjsims-Reach", "lift": "Mjsims-Lift", "carry": "Mjsims-Carry"}  # by the folder their runs are saved in
+TASKS = {"reach": "Mjsims-Reach", "lift": "Mjsims-Lift", "carry": "Mjsims-Carry",
+         "stack": "Mjsims-Stack"}  # by the folder their runs are saved in
 
 
 def round_of(file):
