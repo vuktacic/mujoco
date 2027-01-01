@@ -16,7 +16,7 @@ from mjsims.lift_env import height, held, tilt
 from mjsims.preview import RUNS, TASKS, pick_brain
 from mjsims.reach_env import HAND, closeness, inside, table_push
 
-ATTEMPTS, ARMS, SIZE = 5, 64, 640  # the clip shows one arm, the statistics use all of them
+ATTEMPTS, ARMS, SIZE = 3, 64, 640  # the clip shows one arm, the statistics use all of them
 
 
 def main():
@@ -97,9 +97,9 @@ def main():
         print(f"time to pass 1.5: median {first.nanmedian():.2f} s")
     print(f"while holding, last second: command changes by {move[:, -50:].diff(dim=1).abs().mean():.2f} of full range 1 per decision, "
           f"joints move {np.degrees(speed[:, -50:].mean().item()):.1f} deg/s")
-    held = push[:, -50:]
-    print(f"table push while holding: mean {held.mean():.1f} N, worst attempt {held.mean(dim=1).max():.1f} N, "
-          f"touching {(held > 0.5).float().mean():.0%} of the time; hardest hit in an attempt: median {push.amax(dim=1).median():.0f} N")
+    holding = push[:, -50:]
+    print(f"table push while holding: mean {holding.mean():.1f} N, worst attempt {holding.mean(dim=1).max():.1f} N, "
+          f"touching {(holding > 0.5).float().mean():.0%} of the time; hardest hit in an attempt: median {push.amax(dim=1).median():.0f} N")
     print(f"clip: {out}")
     env.close()
 
