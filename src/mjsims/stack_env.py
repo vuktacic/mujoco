@@ -24,6 +24,8 @@ AROUND_BLOCK = 0.25  # share that start with the open jaws around the loose bloc
 ENDING_SECONDS = 1.5  # and how long those last. Short, so more of the practice is about the ending itself.
 TWIST_FREE = 0.5  # share of the wrist's turning range that is free to use. A block looks the same every quarter turn.
 
+NEAR = 0.08  # metres from the jaws to the block where the steep closeness points have dropped to about a quarter
+
 # When the block counts as resting on the stack, whether or not the jaws are still around it
 REST_SIDE = 0.012  # metres off centre. Past 0.015 it would tip off.
 REST_LOW, REST_HIGH = 0.003, 0.006  # metres below and above the height where it rests
@@ -70,6 +72,11 @@ def stacked(env, asset_cfg=HAND):
 def or_resting(env, asset_cfg, func):
     """Another task's points, kept in full once the block rests on the stack."""
     return torch.where(resting(env), 1.0, func(env, asset_cfg))
+
+
+def near(env, asset_cfg):
+    """Closeness again, but steep over the last stretch. The plain one is spread over 80 cm, too faint next to stacking."""
+    return 1 - torch.tanh(hand_away(env, asset_cfg) / NEAR)
 
 
 def _in_place(env, asset_cfg):
@@ -207,8 +214,9 @@ def stack_env_cfg(play=False, in_a_row=False):
     points = {  # most it can earn, and how
         "closeness": (1.0, or_resting, {**hand, "func": reach_closeness}),
         "inside": (1.0, or_resting, {**hand, "func": reach_inside}),
-        "grip": (1.0, or_resting, {**hand, "func": grip}),
-        "lift": (2.0, lift, hand),
+        "near": (3.0, or_resting, {**hand, "func": near}),
+        "grip": (3.0, or_resting, {**hand, "func": grip}),
+        "lift": (4.0, lift, hand),
         "level": (1.0, level, hand),
         "carry": (2.0, carry, {**hand, "far": CARRY_FAR}),
         "finish": (3.0, carry, {**hand, "far": FINISH_FAR}),
@@ -223,7 +231,7 @@ def stack_env_cfg(play=False, in_a_row=False):
                        "twist": RewardTermCfg(func=twist, weight=-1.0)}
     cfg.terminations["fell"] = TerminationTermCfg(func=fell)  # nothing left to win, and it loses all later points
     cfg.terminations["ending_over"] = TerminationTermCfg(func=ending_over, time_out=True)
-    cfg.metrics = {"resting": MetricsTermCfg(func=resting), "stacked": MetricsTermCfg(func=stacked, params=dict(hand))}
+    cfg.metrics = {"held": MetricsTermCfg(func=held, params=dict(hand)), "resting": MetricsTermCfg(func=resting), "stacked": MetricsTermCfg(func=stacked, params=dict(hand))}
     if in_a_row:
         best = sum(most for most, _, _ in points.values())
         cfg.rewards["already_stacked"] = RewardTermCfg(func=already_stacked, weight=best)
