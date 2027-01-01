@@ -19,7 +19,9 @@ from mjsims.reach_env import BLOCK_FAR, BLOCK_NEAR, HAND, _hand_and_block, block
 from mjsims.reach_score import JAWS_OPEN
 
 SETTLE = 0.03  # metres from the resting spot where the settling points have dropped to about a quarter
-JUST_PLACED = 0.30  # share of attempts that start with the block already on the stack, so the ending is learned first
+JUST_PLACED = 0.50  # share of attempts that start with the block already on the stack, so the ending is learned first
+ENDING_SECONDS = 1.5  # and how long those last. Short, so more of the practice is about the ending itself.
+TWIST_FREE = 0.5  # share of the wrist's turning range that is free to use. A block looks the same every quarter turn.
 
 # When the block counts as resting on the stack, whether or not the jaws are still around it
 REST_SIDE = 0.012  # metres off centre. Past 0.015 it would tip off.
@@ -107,6 +109,7 @@ def already_stacked(env):
     if not hasattr(env, "_already_stacked"):
         env._already_stacked = torch.zeros(env.num_envs, device=env.device)
         env._stacked_for = torch.zeros(env.num_envs, device=env.device)
+        env._ending_only = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
     return env._already_stacked
 
 
@@ -114,9 +117,20 @@ def fell(env):
     return ~standing(env)
 
 
+def ending_over(env):
+    already_stacked(env)
+    return env._ending_only & (env.episode_length_buf >= ENDING_SECONDS / env.step_dt)
+
+
 def overreach(env):
     """Asking a joint to go faster than it can, or past its limit. Free, it drifts far past, where small tries do nothing."""
     return env.action_manager.get_term("joints").wasted.square().sum(dim=1)
+
+
+def twist(env):
+    """Turning the wrist far to one side: 0 while in the free part of its range, 1 at the limit."""
+    term = env.action_manager.get_term("joints")
+    return ((term.command[:, 4].abs() / term.high[:, 4] - TWIST_FREE) / (1 - TWIST_FREE)).clamp(0, 1)
 
 
 # --- What it sees, on top of the carry task ---
@@ -146,8 +160,8 @@ def close_up(env):
 
 
 def start_over(env, env_ids, just_placed):
-    place_everything(env, env_ids, just_placed)
     already_stacked(env)[env_ids] = 0
+    env._ending_only[env_ids] = place_everything(env, env_ids, just_placed)
     env._stacked_for[env_ids] = 0
 
 
@@ -203,8 +217,10 @@ def stack_env_cfg(play=False, in_a_row=False):
     }
     cfg.rewards = {name: RewardTermCfg(func=func, weight=most, params=dict(params))
                    for name, (most, func, params) in points.items()} | {
-                       "pressing": cfg.rewards["pressing"], "overreach": RewardTermCfg(func=overreach, weight=-0.1)}
+                       "pressing": cfg.rewards["pressing"], "overreach": RewardTermCfg(func=overreach, weight=-0.1),
+                       "twist": RewardTermCfg(func=twist, weight=-1.0)}
     cfg.terminations["fell"] = TerminationTermCfg(func=fell)  # nothing left to win, and it loses all later points
+    cfg.terminations["ending_over"] = TerminationTermCfg(func=ending_over, time_out=True)
     cfg.metrics = {"resting": MetricsTermCfg(func=resting), "stacked": MetricsTermCfg(func=stacked, params=dict(hand))}
     if in_a_row:
         best = sum(most for most, _, _ in points.values())

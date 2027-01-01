@@ -127,6 +127,7 @@ def place_everything(env, env_ids, just_placed=0.0):
     """Pose the arm, build a slightly crooked stack of random height, and put the loose block somewhere clear of it.
 
     just_placed: share of attempts where the loose block starts on top of the stack, inside the open jaws.
+    Returns which ones those are.
     """
     n = len(env_ids)
     place_arm_anyhow(env, env_ids, clearance=START_ABOVE_STACK)
@@ -169,6 +170,7 @@ def place_everything(env, env_ids, just_placed=0.0):
     on_stack = place + _either_way(env, (n, 2), CROOKED_SHIFT)
     _put_down(env, env_ids, "block", torch.where(placed[:, None], on_stack, spots), torch.where(placed, turn, turns),
               blocks * placed)
+    return placed
 
 
 # --- Where the block should go ---
