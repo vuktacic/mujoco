@@ -45,6 +45,7 @@ CLOSE_UP = 0.01  # metres. The other inputs are scaled for the whole table, wher
 
 # Several blocks in one attempt
 NEXT_AFTER = 15  # decisions (0.3 s) the block must stay stacked before the next one appears
+ANOTHER_SECONDS = 1.5  # a finished block pays this many seconds of full points at once
 NEXT_FROM_HAND = 0.10  # metres from the hand where the next block may appear
 
 
@@ -118,13 +119,22 @@ def back_away(env, asset_cfg=HAND):
     return (hand_away(env, asset_cfg) / CLEAR_FULL).clamp(0, 1) * resting(env) * untouched(env)
 
 
-def already_stacked(env):
-    """Blocks stacked earlier in this attempt. They keep paying, so a new block never feels like a loss."""
+def _attempt(env):
+    """What to remember about each attempt: blocks stacked in it, how long the last one has stood, and its time limit."""
     if not hasattr(env, "_already_stacked"):
-        env._already_stacked = torch.zeros(env.num_envs, device=env.device)
-        env._stacked_for = torch.zeros(env.num_envs, device=env.device)
-        env._time_limit = torch.zeros(env.num_envs, device=env.device)
-    return env._already_stacked
+        for name in ("_already_stacked", "_stacked_for", "_time_limit", "_just_joined"):
+            setattr(env, name, torch.zeros(env.num_envs, device=env.device))
+    return env
+
+
+def already_stacked(env):
+    """Blocks stacked earlier in this attempt."""
+    return _attempt(env)._already_stacked
+
+
+def another(env):
+    """Once per block, when it joins the stack and the next one appears. Makes up for losing the finished block's points."""
+    return _attempt(env)._just_joined / env.step_dt
 
 
 def fell(env):
@@ -132,8 +142,7 @@ def fell(env):
 
 
 def cut_short(env):
-    already_stacked(env)
-    return env.episode_length_buf >= env._time_limit / env.step_dt
+    return env.episode_length_buf >= _attempt(env)._time_limit / env.step_dt
 
 
 def overreach(env):
@@ -202,7 +211,7 @@ def start_from_moment(env, env_ids):
 
 
 def start_over(env, env_ids, just_placed, around_block, from_moment):
-    already_stacked(env)[env_ids] = 0
+    _attempt(env)._already_stacked[env_ids] = env._just_joined[env_ids] = 0
     ending = place_everything(env, env_ids, just_placed, around_block)
     env._time_limit[env_ids] = torch.where(ending, ENDING_SECONDS, torch.inf)
     if from_moment > 0:
@@ -218,7 +227,7 @@ def start_over(env, env_ids, just_placed, around_block, from_moment):
 
 def next_block(env, env_ids, asset_cfg):
     """Once the block has stayed stacked for a moment, count it as part of the stack and put out another one."""
-    already_stacked(env)
+    _attempt(env)._just_joined[:] = 0
     env._stacked_for[:] = torch.where(stacked(env, asset_cfg), env._stacked_for + 1, 0)
     done = ((env._stacked_for >= NEXT_AFTER) & (stack_blocks(env) < TALLEST)).nonzero().flatten()
     if len(done) == 0:
@@ -239,6 +248,7 @@ def next_block(env, env_ids, asset_cfg):
     stack_blocks(env)[done] += 1
     env._already_stacked[done] += 1
     env._stacked_for[done] = 0
+    env._just_joined[done] = 1
 
 
 # --- Putting it together ---
@@ -278,7 +288,7 @@ def stack_env_cfg(play=False, in_a_row=False):
     cfg.metrics = {"held": MetricsTermCfg(func=held, params=dict(hand)), "resting": MetricsTermCfg(func=resting), "stacked": MetricsTermCfg(func=stacked, params=dict(hand))}
     if in_a_row:
         best = sum(most for most, _, _ in points.values())
-        cfg.rewards["already_stacked"] = RewardTermCfg(func=already_stacked, weight=best)
+        cfg.rewards["another"] = RewardTermCfg(func=another, weight=best * ANOTHER_SECONDS)
         cfg.events["next_block"] = EventTermCfg(func=next_block, mode="step", params=dict(hand))
         cfg.metrics["already_stacked"] = MetricsTermCfg(func=already_stacked)
         cfg.episode_length_s = 12.0
