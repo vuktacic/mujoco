@@ -234,6 +234,8 @@ def stack_env_cfg(play=False, in_a_row=False):
 def stack_rl_cfg():
     cfg = carry_rl_cfg()
     cfg.experiment_name = "stack"
+    cfg.actor.hidden_dims = cfg.critic.hidden_dims = (512, 256, 128)
+    cfg.actor.distribution_cfg["init_std"] = 0.7
     cfg.algorithm.entropy_coef = 0.0  # no pay for random moves. Placing needs a steady hand.
     cfg.algorithm.desired_kl = 0.02  # how much the brain may change per round. Twice the usual, to learn faster.
     return cfg
