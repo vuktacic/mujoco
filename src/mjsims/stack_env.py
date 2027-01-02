@@ -27,6 +27,8 @@ JUST_PLACED = 0.30  # share of attempts that start with the block already on the
 AROUND_BLOCK = 0.25  # share that start with the open jaws around the loose block on the table, so grabbing is found early
 ENDING_SECONDS = 1.5  # and how long the ones from the ending last. Short, so more of the practice is about the ending itself.
 MOMENTS = Path(__file__).parents[2] / "logs/moments.pt"  # recorded moments from an earlier brain doing the job
+TALL = 0.25  # share that get the tallest stack on top of the even mix, as most of its falls are there
+BESIDE = 0.25  # share with the block right beside the stack. It has to get a dropped block back without hitting the stack.
 FROM_MOMENT = 0.0  # share of attempts that start from one of those
 MOMENT_SECONDS = 3.0  # and how long those last
 TWIST_FREE = 0.5  # share of the wrist's turning range that is free to use. A block looks the same every quarter turn.
@@ -250,9 +252,9 @@ def start_from_moment(env, env_ids):
         env.scene[name].write_root_state_to_sim(state, env_ids=env_ids)
 
 
-def start_over(env, env_ids, just_placed, around_block, from_moment):
+def start_over(env, env_ids, just_placed, around_block, from_moment, tall, beside):
     _attempt(env)._already_stacked[env_ids] = env._just_joined[env_ids] = 0
-    ending = place_everything(env, env_ids, just_placed, around_block)
+    ending = place_everything(env, env_ids, just_placed, around_block, tall, beside)
     env._time_limit[env_ids] = torch.where(ending, ENDING_SECONDS, torch.inf)
     if from_moment > 0:
         if not hasattr(env, "start_commands"):
@@ -309,7 +311,9 @@ def stack_env_cfg(play=False, in_a_row=False, real=True):
     cfg.events["place_everything"] = EventTermCfg(func=start_over, mode="reset",
                                                   params={"just_placed": 0.0 if play else JUST_PLACED,
                                                           "around_block": 0.0 if play else AROUND_BLOCK,
-                                                          "from_moment": 0.0 if play else FROM_MOMENT})
+                                                          "from_moment": 0.0 if play else FROM_MOMENT,
+                                                          "tall": 0.0 if play else TALL,
+                                                          "beside": 0.0 if play else BESIDE})
     points = {  # most it can earn, and how
         "closeness": (1.0, or_resting, {**hand, "func": reach_closeness}),
         "inside": (1.0, or_resting, {**hand, "func": reach_inside}),

@@ -23,6 +23,7 @@ TALLEST = 3  # blocks. Each attempt's stack is 1 to this many.
 STACK_NAMES = [f"stack{n + 1}" for n in range(TALLEST)]  # bottom to top
 STACK_NEAR, STACK_FAR = 0.14, 0.24  # metres from the arm's turning axis, where it can place on all these heights
 STACK_GAP = 0.10  # metres between the stack and the loose block, so the open jaws fit
+BESIDE_GAP = 0.045  # metres between them when the block starts right beside the stack, as if it was dropped there
 CROOKED_SHIFT, CROOKED_TURN = 0.005, np.radians(10)  # how far off each block may sit from the one above it
 PLACING_GAP = 0.0001  # metres under each placed block; blocks placed exactly touching break the GPU physics in 1% of starts
 ARM_ROOM = 0.08  # metres between the stack and the arm's line to the block, when the hand starts at the block
@@ -124,16 +125,19 @@ def _put_down(env, env_ids, name, place, turn, level):
     env.scene[name].write_root_state_to_sim(state, env_ids=env_ids)
 
 
-def place_everything(env, env_ids, just_placed=0.0, around_block=0.0):
+def place_everything(env, env_ids, just_placed=0.0, around_block=0.0, tall=0.0, beside=0.0):
     """Pose the arm, build a slightly crooked stack of random height, and put the loose block somewhere clear of it.
 
     just_placed: share of attempts where the loose block starts on top of the stack, inside the open jaws.
     around_block: share where the open jaws start around or just above the loose block on the table.
+    tall: share that get the tallest stack, on top of the usual even mix of heights.
+    beside: share of the rest where the loose block lies right beside the stack.
     Returns which ones start with the block on the stack.
     """
     n = len(env_ids)
     place_arm_anyhow(env, env_ids, clearance=START_ABOVE_STACK)
     blocks = torch.randint(1, TALLEST + 1, (n,), device=env.device)
+    blocks[torch.rand(n, device=env.device) < tall] = TALLEST
     place = _random_spots(env, (n,), STACK_NEAR, STACK_FAR)
     turn = _either_way(env, (n,), torch.pi / 4)
 
@@ -180,6 +184,15 @@ def place_everything(env, env_ids, just_placed=0.0, around_block=0.0):
     # Try 32 places for the loose block and take the first that is clear of the stack
     tries = _random_spots(env, (n, 32), BLOCK_NEAR, BLOCK_FAR)
     clear = (tries - place[:, None]).norm(dim=2) > STACK_GAP
+    if beside > 0:
+        close = torch.rand(n, device=env.device) < beside
+        way = _either_way(env, (n, 32), torch.pi)
+        gap = BESIDE_GAP + torch.rand((n, 32), device=env.device) * (STACK_GAP - BESIDE_GAP)
+        by_stack = place[:, None] + gap[..., None] * torch.stack([way.cos(), way.sin()], dim=-1)
+        out = by_stack - torch.tensor([TURN_AXIS_X, 0], device=env.device)
+        distance, side = out.norm(dim=2), torch.atan2(out[..., 1], out[..., 0]).abs()
+        in_reach = (distance > BLOCK_NEAR) & (distance < BLOCK_FAR) & (side < BLOCK_SIDE)
+        tries[close], clear[close] = by_stack[close], in_reach[close]
     spots, turns = tries[torch.arange(n, device=env.device), clear.int().argmax(dim=1)], _either_way(env, (n,), torch.pi / 4)
     spots, turns = torch.where(around[:, None], start[:, 5:7], spots), torch.where(around, start[:, 7], turns)
     on_stack = place + _either_way(env, (n, 2), CROOKED_SHIFT)
