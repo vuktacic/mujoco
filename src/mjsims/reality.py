@@ -20,8 +20,8 @@ from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.utils.lab_api.math import matrix_from_quat
 
 from mjsims.carry_env import STACK_NAMES, stack_blocks
-from mjsims.follow import BLOCK_HALF
-from mjsims.reach_env import BLOCK_SIDE, GRASP_CENTRE, MOST_LATE, TURN_AXIS_X, _hand_and_block
+from mjsims.follow import BLOCK_HALF, JOINTS
+from mjsims.reach_env import BLOCK_SIDE, GRASP_CENTRE, MOST_LATE, SERVO_GAIN, TURN_AXIS_X, _hand_and_block
 from mjsims.wrist_camera import blocks_seen, in_picture
 
 # Delay, new for each attempt
@@ -52,6 +52,19 @@ FORCE = (0.8, 1.05)  # times the 12 V servo's force. Supplies sag under load.
 DRAG = (0.8, 1.25)  # times the joints' own friction
 JAW_GRIP = (0.5, 1.1)  # times the jaws' friction
 WEIGHT = 0.35  # blocks weigh from half to twice 20 grams: e^(-2 x this) to e^(2 x this)
+
+# Servos protecting themselves, as shares of full force. LeRobot sets the jaw's numbers on the SO101, the rest are defaults.
+FULL_PUSH = 1 / (SERVO_GAIN * 0.166)  # radians off target where a servo pushes with full force
+JAW_MOST = 0.5
+TIRES_AT, JAW_TIRES_AT = 0.8, 0.25  # pushing harder than this...
+TIRES_AFTER = 2.0  # ...for this many seconds...
+TIRED = 0.2  # ...leaves this much, until it's asked to push less
+
+# The blocks and the surroundings
+SIZE = (0.98, 1.0)  # times 3 cm, for each side of each block. Only smaller, so stacks don't start out squeezed together.
+BLOCK_GRIP = (0.7, 1.3)  # times the friction of the blocks on each other and on the table
+CABLE = 0.3  # newtons each way at the hand, the same for a whole attempt: the camera's cable
+BUMP, BUMP_LASTS, BUMP_EVERY = 1.0, (0.1, 0.3), (2.0, 6.0)  # newtons each way on the forearm, and seconds
 
 # Training can start easy and ramp up to all of the delays and errors above. Thrown in at full strength, a brain would fail
 # most of the time, and then not placing the block at all pays best.
@@ -98,6 +111,8 @@ class Eyes:
         self.searched = torch.zeros(n, len(self.table), device=device)
 
         model, self.mount = env.sim.mj_model, env.scene["robot"].find_bodies("camera_mount")[0][0]
+        self.joints = [model.joint(f"robot/{name}").id for name in JOINTS]
+        self.arm_joints = env.scene["robot"].find_joints(JOINTS, preserve_order=True)[0]
         camera = model.camera("robot/wrist_cam").id
         self.view = math.radians(model.cam_fovy[camera])
         self.camera_pos = torch.tensor(model.cam_pos[camera], device=device, dtype=torch.float)
@@ -134,7 +149,15 @@ class Eyes:
         if self.looked_at != env.common_step_counter:
             self._update(env)
         arms, top = torch.arange(env.num_envs, device=env.device), self.top()
-        return tuple(torch.stack([known[:, 0], known[arms, top]], dim=1) for known in (self.places, self.turns))
+        places, turns = (torch.stack([known[:, 0], known[arms, top]], dim=1) for known in (self.places, self.turns))
+        # Looking a place up goes through the joint angles again. If the arm hasn't moved, their errors cancel out.
+        return places - self._misplaced(env, places), turns
+
+    def _misplaced(self, env, places):
+        """How far off a place seen from the hand ends up, because each joint angle is read slightly wrong."""
+        axes, anchors = env.sim.data.xaxis[:, self.joints], env.sim.data.xanchor[:, self.joints]
+        turned = axes * env.scene["robot"].data.encoder_bias[:, self.arm_joints, None]
+        return torch.linalg.cross(turned[:, None], places[:, :, None] - anchors[:, None]).sum(dim=2)
 
     def top(self):
         """Which block it takes for the stack's top: the highest one it has seen, or the first if it hasn't seen any."""
@@ -165,6 +188,7 @@ class Eyes:
         then = self.past[self.late, arms]
         places = then[:, :, :3] + wrong[:, :, None] * (
             self.together + self.apart + torch.randn_like(self.apart) * SHAKE * strength(env))
+        places = places + self._misplaced(env, places)
         turn = self.turned + torch.randn_like(self.turned) * SHAKE_TURN * strength(env)
         cos, sin, no, one = turn.cos(), turn.sin(), torch.zeros_like(turn), torch.ones_like(turn)
         about_up = torch.stack([cos, -sin, no, sin, cos, no, no, no, one], dim=2).unflatten(2, (3, 3))
@@ -196,6 +220,11 @@ def new_conditions(env, env_ids):
     # Attempts that start in the middle of the job would have seen everything by then
     sight.told[env_ids] = torch.isfinite(env._time_limit[env_ids]) | (torch.rand(n, device=device) >= hidden(env))
     term.late[env_ids] = (torch.rand(n, device=device) * (COMMANDS_LATE * amount + 1)).long()
+    jaw = torch.arange(term.slack.shape[1], device=device) == term.slack.shape[1] - 1
+    term.most = FULL_PUSH * torch.where(jaw, JAW_MOST, 1.0)
+    term.tires_at = FULL_PUSH * torch.where(jaw, JAW_TIRES_AT, TIRES_AT)
+    term.tired = torch.full_like(term.most, FULL_PUSH * TIRED)
+    term.tires_after = TIRES_AFTER
     term.slack[env_ids] = torch.empty(n, term.slack.shape[1], device=device).uniform_(*SLACK)
 
 
@@ -257,9 +286,18 @@ def add_reality(cfg, hand, close_up, looks_resting):
                                         "shared_random": True}),
     } | {f"{name}_weight": (dr.pseudo_inertia, {"asset_cfg": SceneEntityCfg(name, body_names=(".*",)),
                                                 "alpha_range": (-WEIGHT, WEIGHT)}) for name in ("block", *STACK_NAMES)}
+    for name in ("block", *STACK_NAMES):
+        block = {"asset_cfg": SceneEntityCfg(name, geom_names=(".*",)), "operation": "scale"}
+        once[f"{name}_size"] = (dr.geom_size, block | {"ranges": SIZE})
+        once[f"{name}_grip"] = (dr.geom_friction, block | {"ranges": BLOCK_GRIP})
     for name, (func, params) in once.items():
         cfg.events[name] = EventTermCfg(func=func, mode="startup", params=params)
     cfg.events["new_conditions"] = EventTermCfg(func=new_conditions, mode="reset")
+    cfg.events["cable"] = EventTermCfg(func=mdp.apply_external_force_torque, mode="reset", params={
+        "asset_cfg": robot(body_names=("gripper",)), "force_range": (-CABLE, CABLE), "torque_range": (0.0, 0.0)})
+    cfg.events["bumps"] = EventTermCfg(func=mdp.apply_body_impulse, mode="step", params={
+        "asset_cfg": robot(body_names=("lower_arm",)), "force_range": (-BUMP, BUMP), "torque_range": (0.0, 0.0),
+        "duration_s": BUMP_LASTS, "cooldown_s": BUMP_EVERY})
 
 
 assert COMMANDS_LATE <= MOST_LATE

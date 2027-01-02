@@ -110,6 +110,11 @@ class JointNudge(ActionTerm):
         # A real arm is late and has slack in its gears. Both are zero unless reality.py sets them.
         self.late = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)  # physics steps
         self.slack = torch.zeros(self.num_envs, len(JOINTS) + 1, device=self.device)  # radians each way
+        # Real servos also have a limit on how hard they push, and give up after pushing too hard for a while. All of it is
+        # measured in radians between the command and the joint, since that's what sets how hard a servo pushes.
+        none = torch.full((len(JOINTS) + 1,), torch.inf, device=self.device)
+        self.most, self.tires_at, self.tired, self.tires_after = none, none.clone(), none.clone(), torch.inf
+        self.strained = torch.zeros_like(self.slack)  # seconds each servo has been pushing too hard
         self.sent = torch.zeros(MOST_LATE + 1, self.num_envs, len(JOINTS) + 1, device=self.device)  # newest first
 
     @property
@@ -139,8 +144,10 @@ class JointNudge(ActionTerm):
         arrived = self.sent[self.late, torch.arange(self.num_envs, device=self.device)]
         angles = self._entity.data.joint_pos[:, self.joints + self.jaw]
         gap = arrived - angles  # inside the slack, turning the motor doesn't move the joint
-        target = torch.where(self.slack > 0, angles + gap.sign() * (gap.abs() - self.slack).clamp(min=0), arrived)
-        self._entity.set_joint_position_target(target, joint_ids=self.joints + self.jaw)
+        push = gap.sign() * (gap.abs() - self.slack).clamp(min=0)
+        self.strained = torch.where(push.abs() > self.tires_at, self.strained + self._env.physics_dt, 0)
+        most = torch.where(self.strained > self.tires_after, self.tired, self.most)
+        self._entity.set_joint_position_target(angles + push.clamp(-most, most), joint_ids=self.joints + self.jaw)
 
     def reset(self, env_ids=None):
         env_ids = slice(None) if env_ids is None else env_ids
@@ -153,7 +160,7 @@ class JointNudge(ActionTerm):
             use = ~mine.isnan().any(dim=1)
             self.command[env_ids] = torch.where(use[:, None], mine[:, :-1], self.command[env_ids])
             self.jaw_command[env_ids] = torch.where(use[:, None], mine[:, -1:], self.jaw_command[env_ids])
-        self.earlier[env_ids] = 0.0
+        self.earlier[env_ids] = self.strained[env_ids] = 0.0
         self.sent[:, env_ids] = torch.cat([self.command, self.jaw_command], dim=1)[env_ids]
 
 
