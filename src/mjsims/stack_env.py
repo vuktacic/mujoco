@@ -52,7 +52,9 @@ SHOVE_COST = 200.0  # points for each metre the stack is pushed. A clean placeme
 SHOVE_FREE = 0.01  # metres a second the stack may move for free, for settling
 SHOVE_MOST = 0.5  # and the most that counts, so one violent moment can't swamp everything else
 
-FOUND = 5.0  # points, once for finding the loose block with the wrist camera and once for finding the top of the stack
+# Points for seeing something with the wrist camera for the first time. By the time it looks for the stack it usually holds
+# the block, which pays about 13 points a second by itself, so that one has to be worth more.
+FOUND_BLOCK, FOUND_TOP = 5.0, 20.0
 
 # Several blocks in one attempt
 NEXT_AFTER = 15  # decisions (0.3 s) the block must stay stacked before the next one appears
@@ -332,7 +334,8 @@ def stack_env_cfg(play=False, in_a_row=False, real=True):
     cfg.terminations["ending_over"] = TerminationTermCfg(func=cut_short, time_out=True)
     cfg.metrics = {"held": MetricsTermCfg(func=held, params=dict(hand)), "resting": MetricsTermCfg(func=resting), "stacked": MetricsTermCfg(func=stacked, params=dict(hand))}
     if real:
-        cfg.rewards["found"] = RewardTermCfg(func=found, weight=FOUND)
+        cfg.rewards["found_block"] = RewardTermCfg(func=found, weight=FOUND_BLOCK, params={"which": 0})
+        cfg.rewards["found_top"] = RewardTermCfg(func=found, weight=FOUND_TOP, params={"which": 1})
     if in_a_row:
         best = sum(most for most, _, _ in points.values())
         cfg.rewards["another"] = RewardTermCfg(func=another, weight=best * ANOTHER_SECONDS)

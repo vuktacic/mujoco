@@ -90,7 +90,7 @@ class Eyes:
         self.known = torch.zeros(n, BLOCKS, dtype=torch.bool, device=device)
         self.ago = torch.zeros(n, BLOCKS, device=device)  # seconds since it last saw them
         self.told = torch.zeros(n, dtype=torch.bool, device=device)  # gets to know all the places without looking
-        self.found = torch.zeros(n, device=device)  # has it just seen the loose block, or the real top, for the first time
+        self.found = torch.zeros(n, 2, device=device)  # has it just seen the loose block, and the real top, for the first time
         self.picture = torch.rand(n, device=device)  # how far along the next picture is
         sides, out = torch.linspace(-BLOCK_SIDE, BLOCK_SIDE, SEARCH_SIDES, device=device), torch.tensor(SEARCH_OUT, device=device)
         sides, out = (x.flatten() for x in torch.meshgrid(sides, out, indexing="ij"))
@@ -159,7 +159,7 @@ class Eyes:
         wrong = torch.where(told[:, None], there.float(), self.past_seen[self.late, arms])
         new = (wrong > 0) & (arrived | told)[:, None]
         first = new & ~self.known & ~told[:, None]
-        self.found = first[:, 0].float() + first[arms, top]
+        self.found = torch.stack([first[:, 0], first[arms, top]], dim=1).float()
         self.known |= new
         self.ago = torch.where(new, 0, self.ago + env.step_dt)
         then = self.past[self.late, arms]
@@ -233,9 +233,9 @@ def memory(env, real):
     return torch.cat([known.float(), torch.where(known, torch.tanh(ago / LONG_AGO), 1.0), sight.searched], dim=1)
 
 
-def found(env):
-    """Once when the camera first sees the loose block, and once when it first sees the stack's real top."""
-    return eyes(env).found / env.step_dt
+def found(env, which):
+    """Once, when the camera first sees the loose block (0) or the stack's real top (1)."""
+    return eyes(env).found[:, which] / env.step_dt
 
 
 def add_reality(cfg, hand, close_up, looks_resting):
