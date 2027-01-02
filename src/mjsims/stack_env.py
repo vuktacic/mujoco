@@ -13,14 +13,14 @@ from mjlab.tasks.registry import register_mjlab_task
 from mjlab.utils.lab_api.math import matrix_from_quat
 
 from mjsims.carry_env import (CARRY_FAR, FINISH_FAR, STACK_GAP, STACK_NAMES, TALLEST, _put_down, _random_spots,
-                              carry_env_cfg, carry_rl_cfg, distance_to_zone, place_everything, spot, stack_blocks, STANDING,
+                              carry_env_cfg, carry_rl_cfg, distance_to_zone, place_everything, spot, stack_blocks,
                               stack_top, standing)
 from mjsims.follow import BLOCK_HALF, GRIP_CLOSED
 from mjsims.lift_env import (JAW_TOUCHES, LEVEL_NONE, TOUCH, grip, height, held, reach_closeness,
                              reach_inside, tilt)
 from mjsims.reach_env import BLOCK_FAR, BLOCK_NEAR, HAND, _hand_and_block, block_from_hand
 from mjsims.reach_score import JAWS_OPEN
-from mjsims.reality import add_reality, eyes, strength
+from mjsims.reality import add_reality, eyes, found, memory
 
 SETTLE = 0.03  # metres from the resting spot where the settling points have dropped to about a quarter
 JUST_PLACED = 0.30  # share of attempts that start with the block already on the stack, so the ending is learned first
@@ -52,6 +52,8 @@ SHOVE_COST = 200.0  # points for each metre the stack is pushed. A clean placeme
 SHOVE_FREE = 0.01  # metres a second the stack may move for free, for settling
 SHOVE_MOST = 0.5  # and the most that counts, so one violent moment can't swamp everything else
 
+FOUND = 5.0  # points, once for finding the loose block with the wrist camera and once for finding the top of the stack
+
 # Several blocks in one attempt
 NEXT_AFTER = 15  # decisions (0.3 s) the block must stay stacked before the next one appears
 ANOTHER_SECONDS = 1.5  # a finished block pays this many seconds of full points at once
@@ -68,10 +70,10 @@ def resting(env):
     return _rests(env.scene["block"].data.root_link_pos_w - spot(env), tilt(env)) & standing(env)
 
 
-def looks_resting(env, away, top, block_rot):
-    """The same question, answered from what the brain sees."""
+def looks_resting(away, block_rot):
+    """Is the block on top of the highest stack block seen so far? That's as much as the brain can tell."""
     tilted = torch.rad2deg(torch.acos(block_rot[:, 2].abs().amax(dim=1).clamp(max=1)))
-    return _rests(away, tilted) & (top[:, 2] - env.scene.env_origins[:, 2] > BLOCK_HALF * (2 * stack_blocks(env) - 1) - STANDING)
+    return _rests(away, tilted)
 
 
 def untouched(env):
@@ -285,7 +287,7 @@ def next_block(env, env_ids, asset_cfg):
     env._already_stacked[done] += 1
     env._stacked_for[done] = 0
     env._just_joined[done] = 1
-    eyes(env).misjudge(done, strength(env))
+    eyes(env).another(env, done)
 
 
 # --- Putting it together ---
@@ -299,6 +301,7 @@ def stack_env_cfg(play=False, in_a_row=False, real=True):
         group.terms["command_gap"] = ObservationTermCfg(func=command_gap)
         group.terms["close_up"] = ObservationTermCfg(func=close_up)
         group.terms["earlier_actions"] = ObservationTermCfg(func=earlier_actions)
+        group.terms["memory"] = ObservationTermCfg(func=memory, params={"real": real})
     if real:
         add_reality(cfg, HAND, CLOSE_UP, looks_resting)
     cfg.events["place_everything"] = EventTermCfg(func=start_over, mode="reset",
@@ -328,6 +331,8 @@ def stack_env_cfg(play=False, in_a_row=False, real=True):
     cfg.terminations["fell"] = TerminationTermCfg(func=fell)  # nothing left to win, and it loses all later points
     cfg.terminations["ending_over"] = TerminationTermCfg(func=cut_short, time_out=True)
     cfg.metrics = {"held": MetricsTermCfg(func=held, params=dict(hand)), "resting": MetricsTermCfg(func=resting), "stacked": MetricsTermCfg(func=stacked, params=dict(hand))}
+    if real:
+        cfg.rewards["found"] = RewardTermCfg(func=found, weight=FOUND)
     if in_a_row:
         best = sum(most for most, _, _ in points.values())
         cfg.rewards["another"] = RewardTermCfg(func=another, weight=best * ANOTHER_SECONDS)
